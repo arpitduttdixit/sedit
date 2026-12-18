@@ -1,0 +1,196 @@
+mod audio;
+use audio::Clip;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tauri::State;
+
+#[derive(Default)]
+struct Player {
+    closed: AtomicBool,
+    pos: AtomicU64,
+    playing: AtomicBool,
+    failed: AtomicBool,
+    volume: AtomicU32,
+    repeat: AtomicBool,
+}
+type Session = Mutex<Arc<Player>>;
+#[derive(serde::Serialize)]
+struct Info {
+    name: String,
+    duration: f64,
+    rate: u32,
+    channels: usize,
+    peaks: Vec<f32>,
+}
+
+#[tauri::command]
+async fn load(path: Option<String>, session: State<'_, Session>) -> Result<Info, String> {
+    let (clip, name) = match path {
+        Some(s) => {
+            let p = Path::new(&s);
+            (
+                audio::decode(p)?,
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+        None => (audio::demo(), "Afterglow".into()),
+    };
+    let info = Info {
+        name,
+        duration: clip.frames.len() as f64 / clip.rate as f64,
+        rate: clip.rate,
+        channels: clip.channels,
+        peaks: clip.peaks(),
+    };
+    let player = Arc::new(Player::default());
+    player.volume.store(75, SeqCst);
+    {
+        let mut current = session.lock().unwrap();
+        current.closed.store(true, SeqCst);
+        *current = player.clone();
+    }
+    thread::spawn(move || {
+        let clip = Arc::new(clip);
+        let mut stream = None;
+        while !player.closed.load(SeqCst) {
+            if player.playing.load(SeqCst) && stream.is_none() {
+                match output(clip.clone(), player.clone()) {
+                    Ok(s) => stream = Some(s),
+                    Err(_) => {
+                        player.failed.store(true, SeqCst);
+                        player.playing.store(false, SeqCst);
+                    }
+                }
+            } else if !player.playing.load(SeqCst) {
+                stream = None;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+    Ok(info)
+}
+fn output(clip: Arc<Clip>, p: Arc<Player>) -> Result<cpal::Stream, String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("No audio output")?;
+    let config = device.default_output_config().map_err(|e| e.to_string())?;
+    if config.sample_format() != cpal::SampleFormat::F32 {
+        return Err("Expected float output".into());
+    }
+    let step = clip.rate as f64 / config.sample_rate().0 as f64;
+    let channels = config.channels() as usize;
+    let errors = p.clone();
+    let stream = device
+        .build_output_stream(
+            &config.into(),
+            move |buf: &mut [f32], _| render(&clip, &p, buf, channels, step),
+            move |_| {
+                errors.failed.store(true, SeqCst);
+                errors.playing.store(false, SeqCst);
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+fn render(clip: &Clip, p: &Player, buf: &mut [f32], channels: usize, step: f64) {
+    buf.fill(0.);
+    if !p.playing.load(SeqCst) {
+        return;
+    }
+    let start = p.pos.load(SeqCst);
+    let mut pos = f64::from_bits(start) * clip.rate as f64;
+    let gain = p.volume.load(SeqCst) as f32 / 100.;
+    let end = clip.frames.len() as f64;
+    for samples in buf.chunks_exact_mut(channels) {
+        if pos >= end {
+            if p.repeat.load(SeqCst) {
+                pos %= end
+            } else {
+                pos = end;
+                break;
+            }
+        }
+        let i = pos as usize;
+        let a = clip.frames[i];
+        let b = clip.frames[(i + 1).min(clip.frames.len() - 1)];
+        for (ch, s) in samples.iter_mut().take(2).enumerate() {
+            *s = ((a[ch] + (b[ch] - a[ch]) * pos.fract() as f32) * gain).clamp(-1., 1.);
+        }
+        pos += step;
+    }
+    if p.pos
+        .compare_exchange(start, (pos / clip.rate as f64).to_bits(), SeqCst, SeqCst)
+        .is_ok()
+        && pos >= end
+        && !p.repeat.load(SeqCst)
+    {
+        p.playing.store(false, SeqCst);
+    }
+}
+#[tauri::command]
+fn control(
+    session: State<Session>,
+    seek: Option<f64>,
+    play: Option<bool>,
+    volume: Option<u32>,
+    repeat: Option<bool>,
+) -> (f64, bool, bool) {
+    let p = session.lock().unwrap();
+    if let Some(t) = seek {
+        p.pos.store(t.max(0.).to_bits(), SeqCst);
+    }
+    if let Some(v) = volume {
+        p.volume.store(v.min(100), SeqCst);
+    }
+    if let Some(r) = repeat {
+        p.repeat.store(r, SeqCst);
+    }
+    if let Some(b) = play {
+        p.playing.store(b, SeqCst);
+    }
+    (
+        f64::from_bits(p.pos.load(SeqCst)),
+        p.playing.load(SeqCst),
+        p.failed.swap(false, SeqCst),
+    )
+}
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Session::default())
+        .invoke_handler(tauri::generate_handler![load, control])
+        .run(tauri::generate_context!())
+        .expect("SEDIT could not start");
+}
+#[test]
+fn resample_loop_and_end() {
+    let c = Clip {
+        frames: vec![[0.; 2], [1.; 2]],
+        rate: 2,
+        channels: 2,
+    };
+    let p = Player::default();
+    p.playing.store(true, SeqCst);
+    p.volume.store(50, SeqCst);
+    let mut out = [0.; 6];
+    render(&c, &p, &mut out, 1, 0.5);
+    assert_eq!(out, [0., 0.25, 0.5, 0.5, 0., 0.]);
+    assert!(!p.playing.load(SeqCst));
+    p.repeat.store(true, SeqCst);
+    p.playing.store(true, SeqCst);
+    render(&c, &p, &mut out, 1, 1.);
+    assert_eq!(out, [0., 0.5, 0., 0.5, 0., 0.5]);
+}
