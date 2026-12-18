@@ -1,30 +1,16 @@
-# SEDIT
+# SEDIT 0.2.0
 
-An offline macOS player and waveform viewer for guitar and vocal takes. Version 0.1.0 is the first step toward a non-destructive audio editor. It opens one recording at a time and never writes to the source.
+Offline macOS recording and editing for voice and guitar.
 
-## Listen
+1. Select an input and choose **Start recording**. Grant microphone access when prompted. Watch the meter while playing. If the clipping warning appears, reduce the microphone gain.
+2. Pause and resume as needed. **Stop & save** opens the take in the editor. Original 24-bit WAV files stay in ~/Music/SEDIT. Home shows the last 20 takes.
+3. To work on an existing take instead, open or drop a mono or stereo PCM WAV, MP3 or FLAC file.
+4. Click the waveform and choose **Set start here** or **Set end here** to keep the desired section. Toggle **Clean up** during playback to compare. It rolls off low rumble and reduces background sound during quiet gaps. It cannot restore clipped peaks or isolate vocals.
+5. **Export WAV** creates a separate file. Choose an unused name. Volume, mute and loop affect monitoring only. Resume session restores edits during this run. Export before quitting to keep edits. Reset edits reloads the original.
 
-Launch SEDIT and press Space to hear Afterglow, a 24-second plucked-string study synthesized locally. Choose **Open audio** or drop a mono or stereo PCM WAV, MP3 or FLAC file. Click or drag on the waveform to seek. Zoom advances one screen at a time during playback. Loop repeats the whole file.
+## Development
 
-| Keys | Action |
-| --- | --- |
-| ⌘ O | Open recording |
-| Space | Play or pause |
-| ← / → | Seek five seconds |
-| L | Toggle loop |
-| M | Mute or restore volume |
-| Esc | Stop and rewind |
-
-## Develop
-
-Use a Mac with Xcode command line tools, Rust stable and Node 22.12+ with npm. The first build needs network access.
-
-```sh
-npm ci
-npm run tauri dev
-```
-
-Run the desktop development command for native audio and file access. Run each of these from the repository root before a release.
+Use Rust stable, Xcode command line tools and Node 22.12+ with npm. Run npm ci, then npm run tauri dev. For microphone testing use the bundled app so macOS sees the privacy description.
 
 ```sh
 npm run check
@@ -33,10 +19,8 @@ sh tests/formats.sh
 npm run tauri build -- --bundles app
 ```
 
-The format test requires FFmpeg. The local build appears at `target/release/bundle/macos/SEDIT.app`. Keep Tauri's frontend and Rust dependencies on matching minor versions. Commit both lockfiles.
+The format check uses FFmpeg. The app is built in target/release/bundle/macos. Keep Tauri frontend and Rust dependencies on matching minor versions.
 
-## Scope
+Recordings stop automatically at 32 million frames (11 min 7 s at 48 kHz). Imports have the same limit. Inputs use the first one or two channels of the selected floating-point audio device. Use a local Mac input for best results.
 
-Recordings are decoded into memory with a limit of 32 million frames (about 11 minutes at 48 kHz). Playback targets a floating-point Mac sound device. Switching devices may require pausing and restarting playback. Recording, effects, edits and export are future work.
-
-See [architecture](docs/architecture.md) for playback and testing details.
+See [architecture](docs/architecture.md).

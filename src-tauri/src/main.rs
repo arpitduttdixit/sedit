@@ -1,3 +1,5 @@
+mod recorder;
+use tauri::Manager;
 mod audio;
 use audio::Clip;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -14,6 +16,7 @@ use tauri::State;
 
 #[derive(Default)]
 struct Player {
+    audio: Option<Arc<Clip>>,
     closed: AtomicBool,
     pos: AtomicU64,
     playing: AtomicBool,
@@ -32,20 +35,40 @@ struct Info {
 }
 
 #[tauri::command]
-async fn load(path: Option<String>, session: State<'_, Session>) -> Result<Info, String> {
-    let (clip, name) = match path {
-        Some(s) => {
-            let p = Path::new(&s);
-            (
-                audio::decode(p)?,
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        }
-        None => (audio::demo(), "Afterglow".into()),
-    };
+async fn save_wav(path: String, session: State<'_, Session>) -> Result<(), String> {
+    let clip = session
+        .lock()
+        .unwrap()
+        .audio
+        .clone()
+        .ok_or("Open a recording first.")?;
+    if !path.to_lowercase().ends_with(".wav") {
+        return Err("Use a .wav filename.".into());
+    }
+    recorder::export(Path::new(&path), &clip)
+}
+#[tauri::command]
+fn unload(session: State<Session>) {
+    let mut current = session.lock().unwrap();
+    current.closed.store(true, SeqCst);
+    *current = Arc::default();
+}
+#[tauri::command]
+async fn load(
+    path: String,
+    clean: bool,
+    start: f64,
+    end: Option<f64>,
+    session: State<'_, Session>,
+) -> Result<Info, String> {
+    let p = Path::new(&path);
+    let name = p
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut clip = audio::decode(p)?;
+    audio::edit(&mut clip, start, end, clean)?;
     let info = Info {
         name,
         duration: clip.frames.len() as f64 / clip.rate as f64,
@@ -53,7 +76,11 @@ async fn load(path: Option<String>, session: State<'_, Session>) -> Result<Info,
         channels: clip.channels,
         peaks: clip.peaks(),
     };
-    let player = Arc::new(Player::default());
+    let clip = Arc::new(clip);
+    let player = Arc::new(Player {
+        audio: Some(clip.clone()),
+        ..Default::default()
+    });
     player.volume.store(75, SeqCst);
     {
         let mut current = session.lock().unwrap();
@@ -61,7 +88,6 @@ async fn load(path: Option<String>, session: State<'_, Session>) -> Result<Info,
         *current = player.clone();
     }
     thread::spawn(move || {
-        let clip = Arc::new(clip);
         let mut stream = None;
         while !player.closed.load(SeqCst) {
             if player.playing.load(SeqCst) && stream.is_none() {
@@ -171,7 +197,26 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Session::default())
-        .invoke_handler(tauri::generate_handler![load, control])
+        .manage(recorder::Mic::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let mic = window.state::<recorder::Mic>();
+                if mic.active.load(SeqCst) {
+                    api.prevent_close();
+                    mic.stop.store(true, SeqCst);
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            load,
+            control,
+            save_wav,
+            unload,
+            recorder::record,
+            recorder::meter,
+            recorder::inputs,
+            recorder::recent
+        ])
         .run(tauri::generate_context!())
         .expect("SEDIT could not start");
 }

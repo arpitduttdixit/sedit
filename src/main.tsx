@@ -2,9 +2,15 @@ import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AudioLines,
+  ArrowLeft,
+  Mic,
+  Download,
+  ChevronRight,
+  Scissors,
+  WandSparkles,
   FolderOpen,
   Keyboard,
   Play,
@@ -77,9 +83,13 @@ function Wave({
   }, [clip, offset, zoom]);
   return <canvas ref={ref} />;
 }
+function takeName(path: string) {
+  const file = path.split("/").pop()!;
+  const match = file.match(/^Take (\d{13})\.wav$/);
+  return match ? "Take · " + new Date(Number(match[1])).toLocaleString() : file;
+}
 function App() {
   const [clip, set] = useState<Info>(),
-    [demo, isDemo] = useState(true),
     [playing, run] = useState(false),
     [time, tick] = useState(0),
     [volume, vol] = useState(75),
@@ -106,21 +116,145 @@ function App() {
         "Could not play audio. Check your Mac’s sound output and try again.",
       );
   }
-  async function load(path: string | null) {
-    if (lock.current) return;
+  const [path, source] = useState(""),
+    [device, select] = useState(""),
+    [devices, inputs] = useState<string[]>([]),
+    [recent, list] = useState<string[]>([]),
+    [recording, rec] = useState(false),
+    [paused, pause] = useState(false),
+    [elapsed, elapsedSet] = useState(0),
+    [peaks, historySet] = useState<number[]>([]),
+    [clipped, clipWarn] = useState(false),
+    [clean, enhance] = useState(false),
+    [from, left] = useState(0),
+    [to, right] = useState<number | null>(null),
+    [notice, notify] = useState("");
+  const capturing = useRef(false);
+  type Reading = [boolean, number, number, string, string];
+  function refresh() {
+    void invoke<string[]>("recent")
+      .then(list)
+      .catch((e) => warn(String(e)));
+    void invoke<string[]>("inputs")
+      .then(inputs)
+      .catch(() => inputs([]));
+  }
+  const edits = useRef(new Map<string, [boolean, number, number | null]>());
+  const lastPath = useRef("");
+  function reopen(file: string) {
+    const edit = edits.current.get(file);
+    return edit ? load(file, ...edit) : load(file);
+  }
+  async function home() {
+    if (lock.current || capturing.current) return;
+    await control({ play: false });
+    await invoke("unload");
+    set(undefined);
+    source("");
+    warn("");
+    notify("");
+    refresh();
+  }
+  async function start() {
+    if (lock.current || capturing.current) return;
+    capturing.current = true;
+    warn("");
+    notify("");
+    rec(true);
+    pause(false);
+    elapsedSet(0);
+    historySet([]);
+    clipWarn(false);
+    let problem = "";
+    try {
+      await control({ play: false });
+      await invoke("record", { device });
+    } catch (e) {
+      problem = String(e);
+    } finally {
+      const result = await invoke<Reading>("meter");
+      capturing.current = false;
+      rec(false);
+      if (result[3]) {
+        await load(result[3]);
+        notify("Original saved in ~/Music/SEDIT");
+      }
+      if (problem) warn(problem);
+    }
+  }
+  useEffect(() => {
+    if (!recording) return;
+    const id = setInterval(async () => {
+      const [active, t, v] = await invoke<Reading>("meter");
+      if (!active) return;
+      elapsedSet(t);
+      if (v >= 0.995) clipWarn(true);
+      if (!paused) historySet((old) => [...old.slice(-119), v]);
+    }, 50);
+    return () => clearInterval(id);
+  }, [recording, paused]);
+  async function save() {
+    if (!clip || lock.current) return;
     lock.current = true;
     loading(true);
     warn("");
     try {
+      const dest = await saveDialog({
+        defaultPath: clip.name.replace(/\.[^.]*$/, "") + " - edit.wav",
+        filters: [{ name: "WAV", extensions: ["wav"] }],
+      });
+      if (dest) {
+        await invoke("save_wav", { path: dest });
+        notify("Saved " + dest.split("/").pop());
+      }
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      lock.current = false;
+      loading(false);
+    }
+  }
+  async function load(
+    path: string,
+    fx = false,
+    a = 0,
+    b: number | null = null,
+    keep = false,
+  ) {
+    if (lock.current || capturing.current) return;
+    lock.current = true;
+    loading(true);
+    warn("");
+    notify("");
+    try {
       await control({ play: false });
-      const data = await invoke<Info>("load", { path });
+      const data = await invoke<Info>("load", {
+        path,
+        clean: fx,
+        start: a,
+        end: b,
+      });
+      edits.current.set(path, [fx, a, b]);
+      lastPath.current = path;
       set(data);
-      isDemo(!path);
+      source(path);
+      enhance(fx);
+      left(a);
+      right(b);
       scale(1);
-      loop(false);
-      vol(75);
-      lastVol.current = 75;
-      tick(0);
+      if (keep) {
+        await control({
+          volume,
+          repeat,
+          seek: Math.min(time, data.duration),
+          play: playing,
+        });
+      } else {
+        loop(false);
+        vol(75);
+        lastVol.current = 75;
+        tick(0);
+      }
     } catch (e) {
       warn(String(e));
     } finally {
@@ -132,7 +266,7 @@ function App() {
     const path = await open({
       filters: [{ name: "Audio", extensions: ["wav", "mp3", "flac"] }],
     });
-    if (path) await load(path);
+    if (path) await reopen(path);
   }
   function toggle() {
     if (!clip || busy) return;
@@ -155,10 +289,11 @@ function App() {
     void control({ repeat: !repeat });
   }
   useEffect(() => {
-    void load(null);
+    refresh();
     const sub = getCurrentWebview().onDragDropEvent(({ payload: p }) => {
+      if (capturing.current) return;
       hover(p.type === "enter" || p.type === "over");
-      if (p.type === "drop") void load(p.paths[0]);
+      if (p.type === "drop") void reopen(p.paths[0]);
     });
     return () => {
       void sub.then((off) => off());
@@ -171,7 +306,7 @@ function App() {
   }, [playing]);
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (help.current?.open || busy) return;
+      if (help.current?.open || busy || recording) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "o") {
         e.preventDefault();
         void pick();
@@ -216,85 +351,294 @@ function App() {
           alt=""
         />
         SEDIT
-        <div className="fill" />
-        <button
-          title="Keyboard shortcuts"
-          onClick={() => help.current?.showModal()}
-        >
-          <Keyboard size={21} />
-          Shortcuts
-        </button>
-        <button className="open" disabled={busy} onClick={pick}>
-          <FolderOpen />
-          Open audio
-        </button>
-      </header>
-      <main>
-        <section>
-          <div className="tile">
-            <Music2 size={25} />
-          </div>
-          <div className="title">
-            <div className="row">
-              <h1 title={clip?.name}>{clip?.name || "Open a recording"}</h1>
-              {demo && clip && <b>DEMO</b>}
-            </div>
-            <small>
-              {clip
-                ? [
-                    clip.channels === 2 ? "Stereo" : "Mono",
-                    clip.rate / 1000 + " kHz",
-                    clock(duration, true),
-                  ].join("   ·   ")
-                : "WAV, MP3 or FLAC"}
-            </small>
-          </div>
-          <div className="fill" />
-          <div className="time">
-            {clock(time, true)} <span>/ {clock(duration, true)}</span>
-          </div>
-        </section>
-        <article>
-          <div className="toolbar">
-            <AudioLines color="#b99eff" /> Waveform <div className="fill" />
-            <button
-              title="Zoom out"
-              disabled={zoom === 1}
-              onClick={() => scale(zoom / 2)}
-            >
-              <ZoomOut />
+        {clip && !recording && (
+          <>
+            <button disabled={busy} onClick={home}>
+              <ArrowLeft />
+              Home
             </button>
-            <code>{zoom}×</code>
+            <button className="redtext" disabled={busy} onClick={start}>
+              <Mic />
+              New take
+            </button>
+          </>
+        )}
+        <div className="fill" />
+        {!recording && (
+          <button
+            title="Keyboard shortcuts"
+            onClick={() => help.current?.showModal()}
+          >
+            <Keyboard />
+            Shortcuts
+          </button>
+        )}
+        {clip && !recording && (
+          <>
+            <button disabled={busy} onClick={pick}>
+              <FolderOpen />
+              Open audio
+            </button>
+            <button className="open" disabled={busy} onClick={save}>
+              <Download />
+              Export WAV
+            </button>
+          </>
+        )}
+      </header>
+      {recording ? (
+        <main className="studio tracking">
+          <div className="status">
+            <em />
+            {paused ? "Paused" : elapsed ? "Recording" : "Starting microphone…"}
+          </div>
+          <h2>{clock(elapsed, true)}</h2>
+          <div className="scope">
+            {Array.from({ length: 120 }, (_, i) => (
+              <span
+                key={i}
+                style={{
+                  height:
+                    Math.max(
+                      2,
+                      Math.min(
+                        100,
+                        Math.sqrt(peaks[i - 120 + peaks.length] || 0) * 110,
+                      ),
+                    ) + "%",
+                }}
+              />
+            ))}
+          </div>
+          <div className="row">
+            <Mic />
+            {device || "System default"}
+            <div className="fill" />
+            {peaks.at(-1)
+              ? Math.round(20 * Math.log10(peaks.at(-1)!))
+              : "−∞"}{" "}
+            dBFS
+          </div>
+          <div className="meter">
+            <div
+              style={{
+                width:
+                  Math.max(
+                    0,
+                    Math.min(
+                      100,
+                      100 + (100 / 60) * 20 * Math.log10(peaks.at(-1) || 1e-6),
+                    ),
+                  ) + "%",
+              }}
+            />
+          </div>
+          <div className="hint">
+            {clipped
+              ? "Peak near clipping. Lower your input level or move back from the mic."
+              : elapsed > 2 && !paused && !peaks.some((v) => v > 0.00001)
+                ? "No signal detected. Check your input."
+                : "Aim for peaks between −18 and −6 dBFS."}
+          </div>
+          <div className="actions">
             <button
-              title="Zoom in"
-              disabled={zoom >= 32}
-              onClick={() => scale(zoom * 2)}
+              disabled={!elapsed}
+              onClick={() => {
+                void invoke("meter", { pause: !paused });
+                pause(!paused);
+              }}
             >
-              <ZoomIn />
+              {paused ? <Play /> : <Pause />}
+              {paused ? "Resume" : "Pause"}
+            </button>
+            <button
+              className="record"
+              onClick={() => invoke("meter", { stop: true })}
+            >
+              <Square fill="currentColor" />
+              Stop & save
+            </button>
+          </div>
+          <div className="hint">Saving to ~/Music/SEDIT</div>
+        </main>
+      ) : !clip ? (
+        <main className="studio">
+          <div className="row">
+            <h2>Start a session</h2>
+            <div className="fill" />
+            {lastPath.current && (
+              <button disabled={busy} onClick={() => reopen(lastPath.current)}>
+                Resume session <ChevronRight />
+              </button>
+            )}
+          </div>
+          <div className="cards">
+            <div className="card live">
+              <svg
+                className="lines"
+                viewBox="0 0 420 140"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                {Array.from({ length: 22 }, (_, i) => (
+                  <path
+                    key={i}
+                    d={Array.from({ length: 141 }, (_, n) => {
+                      const x = n * 3;
+                      return (
+                        (n ? "L" : "M") +
+                        x +
+                        "," +
+                        (70 +
+                          (14 + 42 * Math.cos(x / 89) ** 2) *
+                            Math.sin(x / 32 + i / 11) +
+                          i * 0.6)
+                      );
+                    }).join(" ")}
+                  />
+                ))}
+              </svg>
+              <label>
+                <Mic />
+                <select
+                  aria-label="Microphone"
+                  value={device}
+                  onChange={(e) => select(e.target.value)}
+                  onFocus={() => void invoke<string[]>("inputs").then(inputs)}
+                >
+                  <option value="">System default microphone</option>
+                  {devices.map((d, i) => (
+                    <option key={i}>{d}</option>
+                  ))}
+                </select>
+              </label>
+              <button className="record" disabled={busy} onClick={start}>
+                <span className="dot" />
+                Start recording
+              </button>
+            </div>
+            <button className="card file" disabled={busy} onClick={pick}>
+              <FolderOpen />
+              <strong>Open audio</strong>
+              <span>Choose a file or drop it here</span>
+              <code>WAV · MP3 · FLAC</code>
+            </button>
+          </div>
+          <div className="row recentTitle">
+            Recent takes
+            <div className="fill" />
+            <code>~/Music/SEDIT</code>
+          </div>
+          <div className="takes">
+            {recent.length ? (
+              recent.map((p) => (
+                <button key={p} disabled={busy} onClick={() => reopen(p)}>
+                  <AudioLines />
+                  {takeName(p)}
+                  <div className="fill" />
+                  <code>WAV</code>
+                  <ChevronRight />
+                </button>
+              ))
+            ) : (
+              <div className="empty">
+                <AudioLines />
+                Record a take and it will appear here automatically.
+              </div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main>
+          <section>
+            <div className="tile">
+              <Music2 size={25} />
+            </div>
+            <div className="title">
+              <div className="row">
+                <h1 title={clip?.name}>{takeName(path)}</h1>
+                {clean && <b>CLEAN</b>}
+              </div>
+              <small>
+                {clip
+                  ? [
+                      clip.channels === 2 ? "Stereo" : "Mono",
+                      clip.rate / 1000 + " kHz",
+                      clock(duration, true),
+                    ].join("   ·   ")
+                  : "WAV, MP3 or FLAC"}
+              </small>
+            </div>
+            <div className="fill" />
+            <div className="time">
+              {clock(time, true)} <span>/ {clock(duration, true)}</span>
+            </div>
+          </section>
+          <div className="editbar">
+            <button
+              disabled={busy}
+              aria-pressed={clean}
+              title="Reduce low rumble and soften noise during quiet gaps"
+              onClick={() => load(path, !clean, from, to, true)}
+            >
+              <WandSparkles />
+              Clean up {clean ? "• On" : ""}
+            </button>
+            <div className="fill" />
+            <Scissors />{" "}
+            <button
+              disabled={busy || time < 0.001 || duration - time < 0.01}
+              onClick={() => load(path, clean, from + time, to)}
+            >
+              Set start here
+            </button>
+            <button
+              disabled={busy || time < 0.01 || duration - time < 0.001}
+              onClick={() => load(path, clean, from, from + time)}
+            >
+              Set end here
             </button>
             <i />
-            <button title="Fit entire recording" onClick={() => scale(1)}>
-              <Maximize2 size={16} />
+            <button
+              disabled={busy || (!from && to === null && !clean)}
+              onClick={() => load(path)}
+            >
+              Reset edits
             </button>
           </div>
-          <div
-            className="plot"
-            role="slider"
-            aria-label="Playback position"
-            tabIndex={0}
-            aria-valuemin={0}
-            aria-valuemax={duration}
-            aria-valuenow={time}
-            onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              jump(
-                duration *
-                  (offset +
-                    e.nativeEvent.offsetX / e.currentTarget.clientWidth / zoom),
-              );
-            }}
-            onPointerMove={(e) => {
-              if (e.currentTarget.hasPointerCapture(e.pointerId))
+          <article>
+            <div className="toolbar">
+              <AudioLines color="#b99eff" /> Waveform <div className="fill" />
+              <button
+                title="Zoom out"
+                disabled={zoom === 1}
+                onClick={() => scale(zoom / 2)}
+              >
+                <ZoomOut />
+              </button>
+              <code>{zoom}×</code>
+              <button
+                title="Zoom in"
+                disabled={zoom >= 32}
+                onClick={() => scale(zoom * 2)}
+              >
+                <ZoomIn />
+              </button>
+              <i />
+              <button title="Fit entire recording" onClick={() => scale(1)}>
+                <Maximize2 size={16} />
+              </button>
+            </div>
+            <div
+              className="plot"
+              role="slider"
+              aria-label="Playback position"
+              tabIndex={0}
+              aria-valuemin={0}
+              aria-valuemax={duration}
+              aria-valuenow={time}
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
                 jump(
                   duration *
                     (offset +
@@ -302,101 +646,116 @@ function App() {
                         e.currentTarget.clientWidth /
                         zoom),
                 );
-            }}
-          >
-            {Array.from({ length: 9 }, (_, i) => (
-              <div key={i} className="mark" style={{ left: i * 12.5 + "%" }}>
-                <code style={{ transform: "translateX(" + -i * 12.5 + "%)" }}>
-                  {clock(
-                    duration * (offset + i / 8 / zoom),
-                    duration / zoom < 8,
-                  )}
-                </code>
+              }}
+              onPointerMove={(e) => {
+                if (e.currentTarget.hasPointerCapture(e.pointerId))
+                  jump(
+                    duration *
+                      (offset +
+                        e.nativeEvent.offsetX /
+                          e.currentTarget.clientWidth /
+                          zoom),
+                  );
+              }}
+            >
+              {Array.from({ length: 9 }, (_, i) => (
+                <div key={i} className="mark" style={{ left: i * 12.5 + "%" }}>
+                  <code style={{ transform: "translateX(" + -i * 12.5 + "%)" }}>
+                    {clock(
+                      duration * (offset + i / 8 / zoom),
+                      duration / zoom < 8,
+                    )}
+                  </code>
+                </div>
+              ))}
+              <div className="wave">
+                {clip && <Wave clip={clip} zoom={zoom} offset={offset} />}
               </div>
-            ))}
-            <div className="wave">
-              {clip && <Wave clip={clip} zoom={zoom} offset={offset} />}
-            </div>
-            <div
-              className="played"
-              style={{ width: (frac - offset) * zoom * 100 + "%" }}
-            />
-          </div>
-          <div className="transport">
-            <div>
-              <button
-                title="Loop track (L)"
-                aria-pressed={repeat}
-                onClick={cycle}
-              >
-                <Repeat2 />
-                Loop
-              </button>
-            </div>
-            <div className="buttons">
-              <button title="Go to beginning" onClick={() => jump(0)}>
-                <SkipBack fill="currentColor" />
-              </button>
-              <button title="Back 5 seconds" onClick={() => jump(time - 5)}>
-                −5s
-              </button>
-              <button
-                disabled={!clip || busy}
-                className="play"
-                title={playing ? "Pause (Space)" : "Play (Space)"}
-                onClick={toggle}
-              >
-                {playing ? (
-                  <Pause size={24} fill="currentColor" />
-                ) : (
-                  <Play size={24} fill="currentColor" />
-                )}
-              </button>
-              <button title="Forward 5 seconds" onClick={() => jump(time + 5)}>
-                +5s
-              </button>
-              <button title="Stop (Esc)" onClick={stop}>
-                <Square fill="currentColor" size={16} />
-              </button>
-            </div>
-            <div className="volume">
-              <button
-                title="Toggle mute (M)"
-                onClick={() => sound(volume ? 0 : lastVol.current)}
-              >
-                {volume ? <Volume2 /> : <VolumeX />}
-              </button>
-              <input
-                type="range"
-                aria-label="Volume"
-                value={volume}
-                style={{
-                  background:
-                    "linear-gradient(90deg,#b69aff " +
-                    volume +
-                    "%,#42424f " +
-                    volume +
-                    "%)",
-                }}
-                onChange={(e) => sound(+e.target.value)}
+              <div
+                className="played"
+                style={{ width: (frac - offset) * zoom * 100 + "%" }}
               />
-              <code>{volume}%</code>
             </div>
-          </div>
-        </article>
-      </main>
+            <div className="transport">
+              <div>
+                <button
+                  title="Loop track (L)"
+                  aria-pressed={repeat}
+                  onClick={cycle}
+                >
+                  <Repeat2 />
+                  Loop
+                </button>
+              </div>
+              <div className="buttons">
+                <button title="Go to beginning" onClick={() => jump(0)}>
+                  <SkipBack fill="currentColor" />
+                </button>
+                <button title="Back 5 seconds" onClick={() => jump(time - 5)}>
+                  −5s
+                </button>
+                <button
+                  disabled={!clip || busy}
+                  className="play"
+                  title={playing ? "Pause (Space)" : "Play (Space)"}
+                  onClick={toggle}
+                >
+                  {playing ? (
+                    <Pause size={24} fill="currentColor" />
+                  ) : (
+                    <Play size={24} fill="currentColor" />
+                  )}
+                </button>
+                <button
+                  title="Forward 5 seconds"
+                  onClick={() => jump(time + 5)}
+                >
+                  +5s
+                </button>
+                <button title="Stop (Esc)" onClick={stop}>
+                  <Square fill="currentColor" size={16} />
+                </button>
+              </div>
+              <div className="volume">
+                <button
+                  title="Toggle mute (M)"
+                  onClick={() => sound(volume ? 0 : lastVol.current)}
+                >
+                  {volume ? <Volume2 /> : <VolumeX />}
+                </button>
+                <input
+                  type="range"
+                  aria-label="Volume"
+                  value={volume}
+                  style={{
+                    background:
+                      "linear-gradient(90deg,#b69aff " +
+                      volume +
+                      "%,#42424f " +
+                      volume +
+                      "%)",
+                  }}
+                  onChange={(e) => sound(+e.target.value)}
+                />
+                <code>{volume}%</code>
+              </div>
+            </div>
+          </article>
+        </main>
+      )}
       <footer>
         <em />
         {busy
-          ? "Loading…"
-          : playing
-            ? "Playing"
-            : time > 0 && time < duration
-              ? "Paused"
-              : "Ready"}
+          ? "Working…"
+          : recording
+            ? "Microphone session"
+            : playing
+              ? "Playing"
+              : notice || "Ready"}
         <div className="fill" />
-        {!demo && <button onClick={() => load(null)}>Load demo</button>}Drop a
-        WAV, MP3 or FLAC file anywhere
+        {clip && !recording
+          ? "Seek on the waveform to trim · Export saves a copy"
+          : "Local audio · 24-bit WAV recording"}
       </footer>
       {drag && (
         <aside>

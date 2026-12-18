@@ -5,8 +5,10 @@
 3. A worker owns the current clip and opens the default CPAL output on play. The callback reads immutable frames and uses atomics for transport controls. It performs linear interpolation when sample rates differ. Avoid allocation, I/O and locks in the callback.
 4. The UI polls the position while playing. A compare-and-exchange prevents a stale playback position from overwriting a concurrent seek. Replacing a clip closes the prior worker. Failed imports leave the previous clip available.
 
-## Development checks
+## Capture and editing
 
-Use rustfmt, Clippy, strict TypeScript and Prettier. Keep DSP independently testable with sample buffers. Verify the demo plays, the clock pauses, the cursor follows a seek, and Stop returns to zero. Check both opening and dropping a real file before release.
+AVFoundation prompts only on record. CPAL sends samples through a bounded single-producer, single-consumer buffer. A blocking worker writes to a new WAV file, refreshing the header every second. On stop, the worker releases the device, drains the buffer, and finalizes the file before opening the editor. A stopped or disconnected stream preserves collected frames.
 
-The first effect should have an instant bypass for listening comparisons. Keep the decoded source immutable and place effects before output volume so future offline export can reuse the same processing.
+Edits reload the original file with absolute trim positions, then optionally apply a 70 Hz high-pass filter and attenuate quiet gaps with a stereo-linked envelope. The export command writes the same processed clip heard during playback, before monitor volume. It refuses to replace an existing file.
+
+Test the recording pipeline with cargo test, including synthetic pause and resume, final buffer draining and WAV decoding. Also check microphone consent, live levels, pause and stop on hardware before shipping.

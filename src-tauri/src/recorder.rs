@@ -1,0 +1,273 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{Manager, State};
+type Result<T> = std::result::Result<T, String>;
+#[derive(Default)]
+pub struct Recorder {
+    pub active: AtomicBool,
+    pub stop: AtomicBool,
+    paused: AtomicBool,
+    failed: AtomicBool,
+    peak: AtomicU32,
+    frames: AtomicU32,
+    rate: AtomicU32,
+    result: Mutex<(String, String)>,
+}
+pub type Mic = Arc<Recorder>;
+fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
+    Ok(app
+        .path()
+        .audio_dir()
+        .map_err(|e| e.to_string())?
+        .join("SEDIT"))
+}
+#[tauri::command]
+pub fn recent(app: tauri::AppHandle) -> Result<Vec<String>> {
+    let dir = folder(&app)?;
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|x| {
+            x.file_name().to_string_lossy().starts_with("Take ")
+                && x.path().extension().is_some_and(|x| x == "wav")
+        })
+        .map(|x| x.path().to_string_lossy().into_owned())
+        .collect();
+    paths.sort_unstable();
+    paths.reverse();
+    paths.truncate(20);
+    Ok(paths)
+}
+#[tauri::command]
+pub fn inputs() -> Vec<String> {
+    cpal::default_host()
+        .input_devices()
+        .map(|list| list.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+#[tauri::command]
+pub fn meter(
+    mic: State<Mic>,
+    pause: Option<bool>,
+    stop: Option<bool>,
+) -> (bool, f64, f32, String, String) {
+    if let Some(b) = pause {
+        mic.paused.store(b, SeqCst)
+    }
+    if stop == Some(true) {
+        mic.stop.store(true, SeqCst)
+    }
+    let active = mic.active.load(SeqCst);
+    let (path, err) = mic.result.lock().unwrap().clone();
+    (
+        active,
+        mic.frames.load(SeqCst) as f64 / mic.rate.load(SeqCst).max(1) as f64,
+        f32::from_bits(mic.peak.swap(0, SeqCst)),
+        path,
+        err,
+    )
+}
+#[tauri::command]
+pub async fn record(app: tauri::AppHandle, mic: State<'_, Mic>, device: String) -> Result<()> {
+    if mic.active.swap(true, SeqCst) {
+        return Err("Already recording.".into());
+    }
+    mic.stop.store(false, SeqCst);
+    mic.paused.store(false, SeqCst);
+    mic.failed.store(false, SeqCst);
+    mic.peak.store(0, SeqCst);
+    mic.frames.store(0, SeqCst);
+    *mic.result.lock().unwrap() = Default::default();
+    let state = mic.inner().clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || capture(&state, device, folder(&app)?))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|x| x);
+    if let Err(e) = &result {
+        mic.result.lock().unwrap().1 = e.clone()
+    }
+    mic.active.store(false, SeqCst);
+    result
+}
+fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn microphone_allowed() -> bool;
+        }
+        // The native helper waits on a worker, never the main or audio thread.
+        if !unsafe { microphone_allowed() } {
+            return Err("Allow SEDIT in System Settings → Privacy & Security → Microphone, then reopen SEDIT.".into());
+        }
+    }
+    let host = cpal::default_host();
+    let input = if device.is_empty() {
+        host.default_input_device()
+    } else {
+        host.input_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().ok().as_ref() == Some(&device))
+    }
+    .ok_or("Microphone unavailable. Choose another input.")?;
+    let config = input.default_input_config().map_err(|e| e.to_string())?;
+    if config.sample_format() != cpal::SampleFormat::F32 {
+        return Err("Choose a Mac input supporting floating-point audio.".into());
+    }
+    let rate = config.sample_rate().0;
+    let stride = config.channels() as usize;
+    let channels = stride.min(2);
+    mic.rate.store(rate, SeqCst);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let path = dir.join(format!("Take {stamp}.wav"));
+    let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize * 2);
+    let p = mic.clone();
+    let fail = mic.clone();
+    let stream = input
+        .build_input_stream(
+            &config.into(),
+            move |data: &[f32], _| {
+                accept(&p, &mut tx, stride, data);
+            },
+            move |_| fail.failed.store(true, SeqCst),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    drain(mic, path, rate, channels, rx, stream)
+}
+fn accept(p: &Recorder, tx: &mut rtrb::Producer<[f32; 2]>, stride: usize, data: &[f32]) {
+    let channels = stride.min(2);
+    if p.paused.load(SeqCst) || p.stop.load(SeqCst) {
+        return;
+    }
+    let mut peak = 0f32;
+    for frame in data.chunks_exact(stride) {
+        let pair = [frame[0], frame[channels - 1]];
+        peak = peak.max(pair[0].abs()).max(pair[1].abs());
+        if tx.push(pair).is_err() {
+            p.failed.store(true, SeqCst);
+            break;
+        }
+    }
+    p.peak.fetch_max(peak.to_bits(), SeqCst);
+}
+fn drain<T>(
+    mic: &Mic,
+    path: PathBuf,
+    rate: u32,
+    channels: usize,
+    mut rx: rtrb::Consumer<[f32; 2]>,
+    stream: T,
+) -> Result<()> {
+    let mut stream = Some(stream);
+    let mut file = writer(&path, rate, channels)?;
+    let mut count = 0u32;
+    let mut last_flush = 0;
+    let mut last_input = std::time::Instant::now();
+    loop {
+        if mic.paused.load(SeqCst) {
+            last_input = std::time::Instant::now()
+        }
+        if last_input.elapsed() > Duration::from_secs(5) {
+            mic.failed.store(true, SeqCst)
+        }
+        if mic.stop.load(SeqCst) || mic.failed.load(SeqCst) || count >= 32_000_000 {
+            stream.take();
+        }
+        let before = count;
+        while count < 32_000_000 {
+            let Ok(frame) = rx.pop() else { break };
+            write_frame(&mut file, frame, channels)?;
+            count += 1;
+        }
+        if count > before {
+            last_input = std::time::Instant::now()
+        }
+        mic.frames.store(count, SeqCst);
+        if count - last_flush >= rate {
+            file.flush().map_err(|e| e.to_string())?;
+            last_flush = count;
+        }
+        if stream.is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    file.finalize().map_err(|e| e.to_string())?;
+    if count == 0 {
+        let _ = std::fs::remove_file(path);
+        return Err("No audio received. Check your microphone and try again.".into());
+    }
+    mic.result.lock().unwrap().0 = path.to_string_lossy().into_owned();
+    if mic.failed.load(SeqCst) {
+        return Err("Input interrupted. The captured audio was saved.".into());
+    }
+    if count >= 32_000_000 {
+        return Err("Take saved at the recording length limit.".into());
+    }
+    Ok(())
+}
+type Writer = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
+fn writer(path: &std::path::Path, rate: u32, channels: usize) -> Result<Writer> {
+    let out = std::fs::File::create_new(path).map_err(|e| format!("Choose a new filename. {e}"))?;
+    hound::WavWriter::new(
+        std::io::BufWriter::new(out),
+        hound::WavSpec {
+            channels: channels as u16,
+            sample_rate: rate,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+fn write_frame(out: &mut Writer, frame: [f32; 2], channels: usize) -> Result<()> {
+    for x in &frame[..channels] {
+        out.write_sample((x.clamp(-1., 1.) * 8388607.).round() as i32)
+            .map_err(|e| e.to_string())?
+    }
+    Ok(())
+}
+pub fn export(path: &std::path::Path, clip: &crate::Clip) -> Result<()> {
+    let mut out = writer(path, clip.rate, clip.channels)?;
+    for frame in &clip.frames {
+        write_frame(&mut out, *frame, clip.channels)?
+    }
+    out.finalize().map_err(|e| e.to_string())
+}
+#[test]
+fn paused_samples_are_skipped_and_stop_saves_the_tail() {
+    let mic = Mic::default();
+    let (mut tx, rx) = rtrb::RingBuffer::new(96000);
+    let path = std::env::temp_dir().join(format!("capture-test-{}.wav", std::process::id()));
+    accept(&mic, &mut tx, 1, &vec![0.1; 24000]);
+    mic.paused.store(true, SeqCst);
+    accept(&mic, &mut tx, 1, &[1.; 128]);
+    mic.paused.store(false, SeqCst);
+    accept(&mic, &mut tx, 1, &vec![-0.6; 24032]);
+    assert_eq!(f32::from_bits(mic.peak.load(SeqCst)), 0.6);
+    mic.stop.store(true, SeqCst);
+    accept(&mic, &mut tx, 1, &[1.; 128]);
+    drain(&mic, path.clone(), 48000, 1, rx, tx).unwrap();
+    let audio = crate::audio::decode(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(audio.frames.len(), 48032);
+    assert!((audio.frames[23999][0] - 0.1).abs() < 0.0001);
+    assert!((audio.frames[24000][0] + 0.6).abs() < 0.0001);
+}

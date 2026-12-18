@@ -347,3 +347,238 @@ kbd {
     font-size: 19px;
   }
 }
+.studio {
+  width: min(940px, 96%);
+  margin: auto;
+  padding-top: clamp(20px, 6vh, 76px);
+  gap: 20px;
+  min-height: 0;
+}
+h2 {
+  font-size: clamp(32px, 4.7vh, 48px);
+  letter-spacing: -1.5px;
+  margin: 0;
+  font-weight: 750;
+}
+.cards {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 20px;
+}
+.card {
+  border: 1px solid #383643;
+  border-radius: 20px;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: clamp(222px, 35vh, 345px);
+  gap: 12px;
+  background: #1c1c24;
+}
+.live {
+  background:
+    radial-gradient(ellipse at 75% 25%, #41283c, transparent 74%), #211c27;
+  border-color: #543340;
+  justify-content: space-between;
+  padding: 24px;
+}
+.lines {
+  position: absolute;
+  top: 23%;
+  width: 100%;
+  height: 48%;
+  fill: none;
+  stroke: #ff8b9d;
+  stroke-width: 0.8;
+  opacity: 0.66;
+  pointer-events: none;
+}
+.live label {
+  display: flex;
+  align-items: center;
+  color: #ff9eae;
+  gap: 8px;
+  z-index: 1;
+  max-width: 100%;
+}
+select {
+  border: 0;
+  background: transparent;
+  font: 600 14px "Manrope Variable";
+  max-width: 90%;
+  cursor: pointer;
+  color: #fff;
+}
+.record,
+.actions button {
+  border-radius: 12px;
+  font-size: 15px;
+  padding: 14px 24px;
+  font-weight: 800;
+  z-index: 1;
+  background: #373441;
+}
+.record,
+.actions .record {
+  background: #ff8999;
+  color: #2c0a15;
+}
+.record:hover {
+  background: #ffa4af;
+  color: #290b12;
+}
+.dot {
+  background: currentColor;
+  border-radius: 50%;
+  width: 12px;
+  height: 12px;
+}
+.file {
+  border-style: dashed;
+  border-color: #58536a;
+  font-size: 14px;
+  color: #bbb7ca;
+}
+.file > svg {
+  width: 45px;
+  height: 45px;
+  color: var(--accent);
+  margin-bottom: 5px;
+  stroke-width: 1.4;
+}
+.file strong {
+  font-size: 22px;
+  color: white;
+}
+.file code {
+  margin-top: 4px;
+}
+.recentTitle {
+  font-size: 17px;
+  font-weight: 750;
+  margin-top: 10px;
+}
+.takes {
+  overflow: auto;
+  min-height: 48px;
+}
+.takes button,
+.empty {
+  width: 100%;
+  padding: 14px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border-top: 1px solid #302f38;
+  border-radius: 0;
+}
+.empty,
+.hint {
+  color: #aaa9bb;
+  font-size: 14px;
+}
+.takes svg {
+  color: var(--accent);
+}
+.tracking {
+  text-align: center;
+  gap: 15px;
+  justify-content: center;
+  padding-top: 2vh;
+}
+.tracking h2 {
+  font: clamp(36px, 8vh, 82px) Menlo;
+}
+.status,
+.actions,
+.editbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+}
+.status,
+.redtext {
+  color: #ff99ad;
+}
+.status em {
+  background: #ff8699;
+}
+.scope {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 22vh;
+  background: #1c1c24;
+  border-radius: 18px;
+  padding: 18px;
+}
+.scope span {
+  flex: 1;
+  background: #c5afff;
+  border-radius: 6px;
+}
+.tracking .row {
+  gap: 10px;
+}
+.meter {
+  background: #343240;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.meter div {
+  height: 9px;
+  background: linear-gradient(90deg, #70dcb5 0 74%, #fdcc76 82%, #ff7185 94%);
+  background-size: 85vw;
+}
+.actions {
+  margin-top: 12px;
+}
+.editbar {
+  margin-bottom: 12px;
+  color: #b39aea;
+  gap: 6px;
+}
+.editbar button {
+  background: #24242e;
+  padding: 9px 12px;
+}
+.editbar button:hover,
+.editbar button[aria-pressed="true"] {
+  color: #ddceff;
+  background: #42345f;
+}
+.editbar i {
+  margin: 0 5px;
+}
+.error {
+  max-width: 90%;
+  width: max-content;
+  z-index: 9;
+}
+section {
+  height: 13vh;
+  min-height: 80px;
+}
+footer {
+  overflow: hidden;
+  white-space: nowrap;
+}
+@media (max-height: 680px) {
+  .studio {
+    gap: 12px;
+    padding-top: 18px;
+  }
+  .card {
+    height: 212px;
+  }
+  .live {
+    padding: 16px;
+  }
+  .tracking {
+    gap: 10px;
+  }
+}

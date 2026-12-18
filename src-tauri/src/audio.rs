@@ -77,54 +77,6 @@ pub fn decode(path: &Path) -> Result<Clip, String> {
     Ok(clip)
 }
 
-// Plucked string delay lines with a low-pass filter in each feedback path.
-pub fn demo() -> Clip {
-    let mut frames = vec![[0f32; 2]; 44100 * 24];
-    let mut seed = 17u32;
-    let chords = [
-        [45, 52, 57, 60, 64, 71],
-        [41, 48, 53, 57, 60, 64],
-        [48, 52, 55, 59, 64, 67],
-        [43, 50, 55, 57, 62, 67],
-    ];
-    for bar in 0..8 {
-        for (beat, note) in [0, 2, 4, 3, 1, 5, 4, 2].into_iter().enumerate() {
-            if (bar == 7 && beat > 3) || (bar % 2 == 1 && beat == 7) {
-                continue;
-            }
-            let pitch = chords[bar % 4][note] as f32;
-            let n = (44100. / (440. * 2f32.powf((pitch - 69.) / 12.)) - 0.5).round() as usize;
-            let mut line: Vec<f32> = (0..n)
-                .map(|_| {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    seed as f32 / u32::MAX as f32 - 0.5
-                })
-                .collect();
-            let gain = [1., 0.48, 0.74, 0.42, 0.89, 0.73, 0.56, 0.43][beat]
-                * [0.76, 0.94, 0.68, 0.81, 1., 0.87, 0.73, 0.6][bar];
-            let start = (bar * 8 + beat) * 44100 * 3 / 8;
-            let mut smooth = 0.;
-            for (i, s) in frames[start..].iter_mut().take(88200).enumerate() {
-                let x = line[i % n];
-                line[i % n] = 0.498 * (x + line[(i + 1) % n]);
-                smooth += 0.23 * (x - smooth);
-                let y =
-                    smooth * gain * (i as f32 / 130.).min(1.) * (1. - i as f32 / 88200.).powi(2);
-                s[0] += y;
-                s[1] += y * (0.78 + note as f32 * 0.08);
-            }
-        }
-    }
-    let max = frames.iter().flatten().fold(0f32, |p, x| p.max(x.abs()));
-    for x in frames.iter_mut().flatten() {
-        *x *= 0.85 / max
-    }
-    Clip {
-        frames,
-        rate: 44100,
-        channels: 2,
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +98,63 @@ mod tests {
                 assert!(c.peaks().iter().any(|x| *x > 0.01));
             }
         }
+    }
+}
+
+pub fn edit(clip: &mut Clip, start: f64, end: Option<f64>, clean: bool) -> Result<(), String> {
+    let rate = clip.rate as f64;
+    let first = (start * rate).round() as usize;
+    let last = end
+        .map(|e| (e * rate).round() as usize)
+        .unwrap_or(clip.frames.len());
+    if first >= last || last > clip.frames.len() {
+        return Err("Choose a longer section to keep.".into());
+    }
+    clip.frames.truncate(last);
+    clip.frames.drain(..first);
+    if !clean {
+        return Ok(());
+    }
+    // High-pass at 70 Hz, then gently attenuate quiet gaps with a linked envelope.
+    let pole = (-std::f32::consts::TAU * 70. / clip.rate as f32).exp();
+    let release = (-1. / (0.12 * clip.rate as f32)).exp();
+    let attack = 1. - (-1. / (0.002 * clip.rate as f32)).exp();
+    let mut low = [0.; 2];
+    let mut env = 0f32;
+    let mut gain = 1.;
+    for f in &mut clip.frames {
+        for ch in 0..2 {
+            low[ch] += (1. - pole) * (f[ch] - low[ch]);
+            f[ch] -= low[ch]
+        }
+        env = (env * release).max(f[0].abs()).max(f[1].abs());
+        let target = 0.25 + 0.75 * ((env - 0.002) / 0.012).clamp(0., 1.);
+        gain += (target - gain) * attack;
+        for x in f {
+            *x = (*x * gain).clamp(-1., 1.)
+        }
+    }
+    Ok(())
+}
+#[test]
+fn take_roundtrip() {
+    for channels in [1, 2] {
+        let path =
+            std::env::temp_dir().join(format!("sedit-test-{}-{channels}.wav", std::process::id()));
+        let mut clip = Clip {
+            frames: vec![[0.3, -0.2]; 48000],
+            channels,
+            rate: 48000,
+        };
+        crate::recorder::export(&path, &clip).unwrap();
+        assert!(crate::recorder::export(&path, &clip).is_err());
+        let read = decode(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(read.frames.len(), 48000);
+        assert_eq!(read.channels, channels);
+        assert!((read.frames[0][0] - 0.3).abs() < 0.0001);
+        edit(&mut clip, 0.1, Some(0.6), true).unwrap();
+        assert_eq!(clip.frames.len(), 24000);
+        assert!(clip.frames[23999][0].abs() < 0.0001);
     }
 }
