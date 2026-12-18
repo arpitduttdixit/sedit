@@ -50,11 +50,21 @@ pub fn recent(app: tauri::AppHandle) -> Result<Vec<String>> {
     Ok(paths)
 }
 #[tauri::command]
-pub fn inputs() -> Vec<String> {
-    cpal::default_host()
-        .input_devices()
-        .map(|list| list.filter_map(|d| d.name().ok()).collect())
-        .unwrap_or_default()
+pub async fn inputs() -> Vec<String> {
+    // Avoid probing every supported format, which opens audio units on macOS.
+    tauri::async_runtime::spawn_blocking(|| {
+        cpal::default_host()
+            .devices()
+            .map(|list| list.filter(usable).filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+fn usable(device: &cpal::Device) -> bool {
+    device
+        .default_input_config()
+        .is_ok_and(|c| c.channels() > 0 && c.sample_format() == cpal::SampleFormat::F32)
 }
 #[tauri::command]
 pub fn meter(
@@ -116,9 +126,9 @@ fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
     let input = if device.is_empty() {
         host.default_input_device()
     } else {
-        host.input_devices()
+        host.devices()
             .map_err(|e| e.to_string())?
-            .find(|d| d.name().ok().as_ref() == Some(&device))
+            .find(|d| d.name().ok().as_ref() == Some(&device) && usable(d))
     }
     .ok_or("Microphone unavailable. Choose another input.")?;
     let config = input.default_input_config().map_err(|e| e.to_string())?;
