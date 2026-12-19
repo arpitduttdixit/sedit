@@ -27,9 +27,11 @@ import {
   Music2,
   Upload,
   Trash2,
+  PanelLeftOpen,
 } from "lucide-react";
 import "@fontsource-variable/manrope";
 import "./style.css";
+import { RecordingLibrary, type RecordingFolder } from "./RecordingLibrary";
 type Info = {
   name: string;
   duration: number;
@@ -122,6 +124,11 @@ function App() {
     [device, select] = useState(""),
     [devices, inputs] = useState<string[]>([]),
     [recent, list] = useState<string[]>([]),
+    [library, setLibrary] = useState<RecordingFolder[]>([]),
+    [libraryOpen, setLibraryOpen] = useState(true),
+    [browseHome, setBrowseHome] = useState(false),
+    [libraryLoading, setLibraryLoading] = useState(false),
+    [libraryError, setLibraryError] = useState(""),
     [recordingScreen, setRecordingScreen] = useState(false),
     [recording, rec] = useState(false),
     [paused, pause] = useState(false),
@@ -136,7 +143,22 @@ function App() {
     [notice, notify] = useState("");
   const capturing = useRef(false);
   type Reading = [boolean, number, number, string, string];
+  const libraryRequest = useRef(0);
+  async function refreshLibrary() {
+    const request = ++libraryRequest.current;
+    setLibraryLoading(true);
+    setLibraryError("");
+    try {
+      const groups = await invoke<RecordingFolder[]>("recording_library");
+      if (request === libraryRequest.current) setLibrary(groups);
+    } catch (e) {
+      if (request === libraryRequest.current) setLibraryError(String(e));
+    } finally {
+      if (request === libraryRequest.current) setLibraryLoading(false);
+    }
+  }
   function refresh() {
+    void refreshLibrary();
     void invoke<string[]>("recent")
       .then(list)
       .catch((e) => warn(String(e)));
@@ -188,6 +210,7 @@ function App() {
       if (result[3]) {
         setRecordingScreen(false);
         await load(result[3]);
+        void refreshLibrary();
         notify(
           "Original saved in ~/Music/SEDIT/" + result[3].split("/").at(-2),
         );
@@ -379,6 +402,11 @@ function App() {
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (help.current?.open || busy || recordingScreen) return;
+      if (
+        e.target instanceof HTMLElement &&
+        e.target.closest(".recording-library")
+      )
+        return;
       if ((e.metaKey || e.ctrlKey) && e.key === "o") {
         e.preventDefault();
         void pick();
@@ -470,297 +498,333 @@ function App() {
           </>
         )}
       </header>
-      {recordingScreen ? (
-        <main className="studio tracking">
-          <div className="status">
-            <em />
-            {!recording
-              ? "Ready to record"
-              : finishing === "discard"
-                ? "Discarding…"
-                : finishing === "save"
-                  ? "Saving…"
-                  : paused
-                    ? "Paused"
-                    : elapsed
-                      ? "Recording"
-                      : "Starting microphone…"}
-          </div>
-          <h2>{clock(elapsed, true)}</h2>
-          <div className="scope">
-            {Array.from({ length: 120 }, (_, i) => (
-              <span
-                key={i}
+      <div
+        className={
+          "workspace" +
+          (!recordingScreen && libraryOpen && (clip || browseHome)
+            ? " library-visible"
+            : "")
+        }
+      >
+        {!recordingScreen && libraryOpen && (clip || browseHome) && (
+          <RecordingLibrary
+            groups={library}
+            selected={path}
+            busy={busy}
+            loading={libraryLoading}
+            error={libraryError}
+            onSelect={(file) => {
+              if (file !== path) void reopen(file);
+            }}
+            onRefresh={() => void refreshLibrary()}
+            onClose={() => setLibraryOpen(false)}
+          />
+        )}
+        {recordingScreen ? (
+          <main className="studio tracking">
+            <div className="status">
+              <em />
+              {!recording
+                ? "Ready to record"
+                : finishing === "discard"
+                  ? "Discarding…"
+                  : finishing === "save"
+                    ? "Saving…"
+                    : paused
+                      ? "Paused"
+                      : elapsed
+                        ? "Recording"
+                        : "Starting microphone…"}
+            </div>
+            <h2>{clock(elapsed, true)}</h2>
+            <div className="scope">
+              {Array.from({ length: 120 }, (_, i) => (
+                <span
+                  key={i}
+                  style={{
+                    height:
+                      Math.max(
+                        2,
+                        Math.min(
+                          100,
+                          Math.sqrt(peaks[i - 120 + peaks.length] || 0) * 110,
+                        ),
+                      ) + "%",
+                  }}
+                />
+              ))}
+            </div>
+            <div className="row">
+              <Mic />
+              {device || "System default"}
+              <div className="fill" />
+              {peaks.at(-1)
+                ? Math.round(20 * Math.log10(peaks.at(-1)!))
+                : "−∞"}{" "}
+              dBFS
+            </div>
+            <div className="meter">
+              <div
                 style={{
-                  height:
+                  width:
                     Math.max(
-                      2,
+                      0,
                       Math.min(
                         100,
-                        Math.sqrt(peaks[i - 120 + peaks.length] || 0) * 110,
+                        100 +
+                          (100 / 60) * 20 * Math.log10(peaks.at(-1) || 1e-6),
                       ),
                     ) + "%",
                 }}
               />
-            ))}
-          </div>
-          <div className="row">
-            <Mic />
-            {device || "System default"}
-            <div className="fill" />
-            {peaks.at(-1)
-              ? Math.round(20 * Math.log10(peaks.at(-1)!))
-              : "−∞"}{" "}
-            dBFS
-          </div>
-          <div className="meter">
-            <div
-              style={{
-                width:
-                  Math.max(
-                    0,
-                    Math.min(
-                      100,
-                      100 + (100 / 60) * 20 * Math.log10(peaks.at(-1) || 1e-6),
-                    ),
-                  ) + "%",
-              }}
-            />
-          </div>
-          <div className="hint">
-            {clipped
-              ? "Peak near clipping. Lower your input level or move back from the mic."
-              : elapsed > 2 && !paused && !peaks.some((v) => v > 0.00001)
-                ? "No signal detected. Check your input."
-                : "Aim for peaks between −18 and −6 dBFS."}
-          </div>
-          <div className="actions">
-            {!recording ? (
-              <button className="record" onClick={start}>
-                <span className="dot" />
-                Start recording
-              </button>
-            ) : (
-              <>
-                <button
-                  disabled={!elapsed || !!finishing}
-                  onClick={() => {
-                    void invoke("meter", { pause: !paused });
-                    pause(!paused);
-                  }}
-                >
-                  {paused ? <Play /> : <Pause />}
-                  {paused ? "Resume" : "Pause"}
+            </div>
+            <div className="hint">
+              {clipped
+                ? "Peak near clipping. Lower your input level or move back from the mic."
+                : elapsed > 2 && !paused && !peaks.some((v) => v > 0.00001)
+                  ? "No signal detected. Check your input."
+                  : "Aim for peaks between −18 and −6 dBFS."}
+            </div>
+            <div className="actions">
+              {!recording ? (
+                <button className="record" onClick={start}>
+                  <span className="dot" />
+                  Start recording
                 </button>
+              ) : (
+                <>
+                  <button
+                    disabled={!elapsed || !!finishing}
+                    onClick={() => {
+                      void invoke("meter", { pause: !paused });
+                      pause(!paused);
+                    }}
+                  >
+                    {paused ? <Play /> : <Pause />}
+                    {paused ? "Resume" : "Pause"}
+                  </button>
+                  <button
+                    className="record"
+                    disabled={!micReady || !!finishing}
+                    onClick={() => finishRecording("save")}
+                  >
+                    <Square fill="currentColor" />
+                    Stop & save
+                  </button>
+                  <button
+                    className="discard"
+                    disabled={!micReady || !!finishing}
+                    onClick={() => finishRecording("discard")}
+                  >
+                    <Trash2 />
+                    Discard
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="hint">Saving by start date in ~/Music/SEDIT</div>
+          </main>
+        ) : !clip ? (
+          <main className="studio">
+            <div className="row">
+              <h2>Start a session</h2>
+              <div className="fill" />
+              {lastPath.current && (
                 <button
-                  className="record"
-                  disabled={!micReady || !!finishing}
-                  onClick={() => finishRecording("save")}
+                  disabled={busy}
+                  onClick={() => reopen(lastPath.current)}
                 >
-                  <Square fill="currentColor" />
-                  Stop & save
+                  Resume session <ChevronRight />
                 </button>
-                <button
-                  className="discard"
-                  disabled={!micReady || !!finishing}
-                  onClick={() => finishRecording("discard")}
+              )}
+            </div>
+            <div className="cards">
+              <div className="card live">
+                <svg
+                  className="lines"
+                  viewBox="0 0 420 140"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
                 >
-                  <Trash2 />
-                  Discard
-                </button>
-              </>
-            )}
-          </div>
-          <div className="hint">Saving by start date in ~/Music/SEDIT</div>
-        </main>
-      ) : !clip ? (
-        <main className="studio">
-          <div className="row">
-            <h2>Start a session</h2>
-            <div className="fill" />
-            {lastPath.current && (
-              <button disabled={busy} onClick={() => reopen(lastPath.current)}>
-                Resume session <ChevronRight />
-              </button>
-            )}
-          </div>
-          <div className="cards">
-            <div className="card live">
-              <svg
-                className="lines"
-                viewBox="0 0 420 140"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
-                {Array.from({ length: 22 }, (_, i) => (
-                  <path
-                    key={i}
-                    d={Array.from({ length: 141 }, (_, n) => {
-                      const x = n * 3;
-                      return (
-                        (n ? "L" : "M") +
-                        x +
-                        "," +
-                        (70 +
-                          (14 + 42 * Math.cos(x / 89) ** 2) *
-                            Math.sin(x / 32 + i / 11) +
-                          i * 0.6)
-                      );
-                    }).join(" ")}
-                  />
-                ))}
-              </svg>
-              <label>
-                <Mic />
-                <select
-                  aria-label="Microphone"
-                  value={device}
-                  onChange={(e) => select(e.target.value)}
-                  onFocus={() => void invoke<string[]>("inputs").then(inputs)}
-                >
-                  <option value="">System default microphone</option>
-                  {devices.map((d, i) => (
-                    <option key={i}>{d}</option>
+                  {Array.from({ length: 22 }, (_, i) => (
+                    <path
+                      key={i}
+                      d={Array.from({ length: 141 }, (_, n) => {
+                        const x = n * 3;
+                        return (
+                          (n ? "L" : "M") +
+                          x +
+                          "," +
+                          (70 +
+                            (14 + 42 * Math.cos(x / 89) ** 2) *
+                              Math.sin(x / 32 + i / 11) +
+                            i * 0.6)
+                        );
+                      }).join(" ")}
+                    />
                   ))}
-                </select>
-              </label>
-              <button className="record" disabled={busy} onClick={start}>
-                <span className="dot" />
-                Start recording
-              </button>
-            </div>
-            <button className="card file" disabled={busy} onClick={pick}>
-              <FolderOpen />
-              <strong>Open audio</strong>
-              <span>Choose a file or drop it here</span>
-              <code>WAV · MP3 · FLAC</code>
-            </button>
-          </div>
-          <div className="row recentTitle">
-            Recent takes
-            <div className="fill" />
-            <code>~/Music/SEDIT</code>
-          </div>
-          <div className="takes">
-            {recent.length ? (
-              recent.map((p) => (
-                <button key={p} disabled={busy} onClick={() => reopen(p)}>
-                  <AudioLines />
-                  {takeName(p)}
-                  <div className="fill" />
-                  <code>WAV</code>
-                  <ChevronRight />
+                </svg>
+                <label>
+                  <Mic />
+                  <select
+                    aria-label="Microphone"
+                    value={device}
+                    onChange={(e) => select(e.target.value)}
+                    onFocus={() => void invoke<string[]>("inputs").then(inputs)}
+                  >
+                    <option value="">System default microphone</option>
+                    {devices.map((d, i) => (
+                      <option key={i}>{d}</option>
+                    ))}
+                  </select>
+                </label>
+                <button className="record" disabled={busy} onClick={start}>
+                  <span className="dot" />
+                  Start recording
                 </button>
-              ))
-            ) : (
-              <div className="empty">
-                <AudioLines />
-                Record a take and it will appear here automatically.
               </div>
-            )}
-          </div>
-        </main>
-      ) : (
-        <main>
-          <section>
-            <div className="tile">
-              <Music2 size={25} />
-            </div>
-            <div className="title">
-              <div className="row">
-                <h1 title={clip?.name}>{takeName(path)}</h1>
-                {clean && <b>CLEAN</b>}
-              </div>
-              <small>
-                {clip
-                  ? [
-                      clip.channels === 2 ? "Stereo" : "Mono",
-                      clip.rate / 1000 + " kHz",
-                      clock(duration, true),
-                    ].join("   ·   ")
-                  : "WAV, MP3 or FLAC"}
-              </small>
-            </div>
-            <div className="fill" />
-            <div className="time">
-              {clock(time, true)} <span>/ {clock(duration, true)}</span>
-            </div>
-          </section>
-          <div className="editbar">
-            <button
-              disabled={busy}
-              aria-pressed={clean}
-              title="Reduce low rumble and soften noise during quiet gaps"
-              onClick={() => load(path, !clean, from, to, true)}
-            >
-              <WandSparkles />
-              Clean up {clean ? "• On" : ""}
-            </button>
-            <div className="fill" />
-            <Scissors />{" "}
-            <button
-              disabled={busy || time < 0.001 || duration - time < 0.01}
-              onClick={() => load(path, clean, from + time, to)}
-            >
-              Set start here
-            </button>
-            <button
-              disabled={busy || time < 0.01 || duration - time < 0.001}
-              onClick={() => load(path, clean, from, from + time)}
-            >
-              Set end here
-            </button>
-            <i />
-            <button
-              disabled={busy || (!from && to === null && !clean)}
-              onClick={() => load(path)}
-            >
-              Reset edits
-            </button>
-          </div>
-          <article>
-            <div className="toolbar">
-              <AudioLines color="#b99eff" /> Waveform <div className="fill" />
-              <button
-                title="Zoom out"
-                disabled={zoom === 1}
-                onClick={() => scale(zoom / 2)}
-              >
-                <ZoomOut />
+              <button className="card file" disabled={busy} onClick={pick}>
+                <FolderOpen />
+                <strong>Open audio</strong>
+                <span>Choose a file or drop it here</span>
+                <code>WAV · MP3 · FLAC</code>
               </button>
-              <code>{zoom}×</code>
+            </div>
+            <div className="row recentTitle">
+              Recent takes
+              <div className="fill" />
               <button
-                title="Zoom in"
-                disabled={zoom >= 32}
-                onClick={() => scale(zoom * 2)}
+                onClick={() => {
+                  setBrowseHome(true);
+                  setLibraryOpen(true);
+                  void refreshLibrary();
+                }}
               >
-                <ZoomIn />
+                <PanelLeftOpen /> Browse recordings
+              </button>
+              <code>~/Music/SEDIT</code>
+            </div>
+            <div className="takes">
+              {recent.length ? (
+                recent.map((p) => (
+                  <button key={p} disabled={busy} onClick={() => reopen(p)}>
+                    <AudioLines />
+                    {takeName(p)}
+                    <div className="fill" />
+                    <code>WAV</code>
+                    <ChevronRight />
+                  </button>
+                ))
+              ) : (
+                <div className="empty">
+                  <AudioLines />
+                  Record a take and it will appear here automatically.
+                </div>
+              )}
+            </div>
+          </main>
+        ) : (
+          <main className="editor">
+            {!libraryOpen && (
+              <button
+                className="library-reveal"
+                onClick={() => {
+                  setLibraryOpen(true);
+                  void refreshLibrary();
+                }}
+              >
+                <PanelLeftOpen /> Show recordings
+              </button>
+            )}
+            <section>
+              <div className="tile">
+                <Music2 size={25} />
+              </div>
+              <div className="title">
+                <div className="row">
+                  <h1 title={clip?.name}>{takeName(path)}</h1>
+                  {clean && <b>CLEAN</b>}
+                </div>
+                <small>
+                  {clip
+                    ? [
+                        clip.channels === 2 ? "Stereo" : "Mono",
+                        clip.rate / 1000 + " kHz",
+                        clock(duration, true),
+                      ].join("   ·   ")
+                    : "WAV, MP3 or FLAC"}
+                </small>
+              </div>
+              <div className="fill" />
+              <div className="time">
+                {clock(time, true)} <span>/ {clock(duration, true)}</span>
+              </div>
+            </section>
+            <div className="editbar">
+              <button
+                disabled={busy}
+                aria-pressed={clean}
+                title="Reduce low rumble and soften noise during quiet gaps"
+                onClick={() => load(path, !clean, from, to, true)}
+              >
+                <WandSparkles />
+                Clean up {clean ? "• On" : ""}
+              </button>
+              <div className="fill" />
+              <Scissors />{" "}
+              <button
+                disabled={busy || time < 0.001 || duration - time < 0.01}
+                onClick={() => load(path, clean, from + time, to)}
+              >
+                Set start here
+              </button>
+              <button
+                disabled={busy || time < 0.01 || duration - time < 0.001}
+                onClick={() => load(path, clean, from, from + time)}
+              >
+                Set end here
               </button>
               <i />
-              <button title="Fit entire recording" onClick={() => scale(1)}>
-                <Maximize2 size={16} />
+              <button
+                disabled={busy || (!from && to === null && !clean)}
+                onClick={() => load(path)}
+              >
+                Reset edits
               </button>
             </div>
-            <div
-              className="plot"
-              role="slider"
-              aria-label="Playback position"
-              tabIndex={0}
-              aria-valuemin={0}
-              aria-valuemax={duration}
-              aria-valuenow={time}
-              onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId);
-                jump(
-                  duration *
-                    (offset +
-                      e.nativeEvent.offsetX /
-                        e.currentTarget.clientWidth /
-                        zoom),
-                );
-              }}
-              onPointerMove={(e) => {
-                if (e.currentTarget.hasPointerCapture(e.pointerId))
+            <article>
+              <div className="toolbar">
+                <AudioLines color="#b99eff" /> Waveform <div className="fill" />
+                <button
+                  title="Zoom out"
+                  disabled={zoom === 1}
+                  onClick={() => scale(zoom / 2)}
+                >
+                  <ZoomOut />
+                </button>
+                <code>{zoom}×</code>
+                <button
+                  title="Zoom in"
+                  disabled={zoom >= 32}
+                  onClick={() => scale(zoom * 2)}
+                >
+                  <ZoomIn />
+                </button>
+                <i />
+                <button title="Fit entire recording" onClick={() => scale(1)}>
+                  <Maximize2 size={16} />
+                </button>
+              </div>
+              <div
+                className="plot"
+                role="slider"
+                aria-label="Playback position"
+                tabIndex={0}
+                aria-valuemin={0}
+                aria-valuemax={duration}
+                aria-valuenow={time}
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
                   jump(
                     duration *
                       (offset +
@@ -768,93 +832,110 @@ function App() {
                           e.currentTarget.clientWidth /
                           zoom),
                   );
-              }}
-            >
-              {Array.from({ length: 9 }, (_, i) => (
-                <div key={i} className="mark" style={{ left: i * 12.5 + "%" }}>
-                  <code style={{ transform: "translateX(" + -i * 12.5 + "%)" }}>
-                    {clock(
-                      duration * (offset + i / 8 / zoom),
-                      duration / zoom < 8,
-                    )}
-                  </code>
+                }}
+                onPointerMove={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId))
+                    jump(
+                      duration *
+                        (offset +
+                          e.nativeEvent.offsetX /
+                            e.currentTarget.clientWidth /
+                            zoom),
+                    );
+                }}
+              >
+                {Array.from({ length: 9 }, (_, i) => (
+                  <div
+                    key={i}
+                    className="mark"
+                    style={{ left: i * 12.5 + "%" }}
+                  >
+                    <code
+                      style={{ transform: "translateX(" + -i * 12.5 + "%)" }}
+                    >
+                      {clock(
+                        duration * (offset + i / 8 / zoom),
+                        duration / zoom < 8,
+                      )}
+                    </code>
+                  </div>
+                ))}
+                <div className="wave">
+                  {clip && <Wave clip={clip} zoom={zoom} offset={offset} />}
                 </div>
-              ))}
-              <div className="wave">
-                {clip && <Wave clip={clip} zoom={zoom} offset={offset} />}
-              </div>
-              <div
-                className="played"
-                style={{ width: (frac - offset) * zoom * 100 + "%" }}
-              />
-            </div>
-            <div className="transport">
-              <div>
-                <button
-                  title="Loop track (L)"
-                  aria-pressed={repeat}
-                  onClick={cycle}
-                >
-                  <Repeat2 />
-                  Loop
-                </button>
-              </div>
-              <div className="buttons">
-                <button title="Go to beginning" onClick={() => jump(0)}>
-                  <SkipBack fill="currentColor" />
-                </button>
-                <button title="Back 5 seconds" onClick={() => jump(time - 5)}>
-                  −5s
-                </button>
-                <button
-                  disabled={!clip || busy}
-                  className="play"
-                  title={playing ? "Pause (Space)" : "Play (Space)"}
-                  onClick={toggle}
-                >
-                  {playing ? (
-                    <Pause size={24} fill="currentColor" />
-                  ) : (
-                    <Play size={24} fill="currentColor" />
-                  )}
-                </button>
-                <button
-                  title="Forward 5 seconds"
-                  onClick={() => jump(time + 5)}
-                >
-                  +5s
-                </button>
-                <button title="Stop (Esc)" onClick={stop}>
-                  <Square fill="currentColor" size={16} />
-                </button>
-              </div>
-              <div className="volume">
-                <button
-                  title="Toggle mute (M)"
-                  onClick={() => sound(volume ? 0 : lastVol.current)}
-                >
-                  {volume ? <Volume2 /> : <VolumeX />}
-                </button>
-                <input
-                  type="range"
-                  aria-label="Volume"
-                  value={volume}
-                  style={{
-                    background:
-                      "linear-gradient(90deg,#b69aff " +
-                      volume +
-                      "%,#42424f " +
-                      volume +
-                      "%)",
-                  }}
-                  onChange={(e) => sound(+e.target.value)}
+                <div
+                  className="played"
+                  style={{ width: (frac - offset) * zoom * 100 + "%" }}
                 />
-                <code>{volume}%</code>
               </div>
-            </div>
-          </article>
-        </main>
-      )}
+              <div className="transport">
+                <div>
+                  <button
+                    title="Loop track (L)"
+                    aria-pressed={repeat}
+                    onClick={cycle}
+                  >
+                    <Repeat2 />
+                    Loop
+                  </button>
+                </div>
+                <div className="buttons">
+                  <button title="Go to beginning" onClick={() => jump(0)}>
+                    <SkipBack fill="currentColor" />
+                  </button>
+                  <button title="Back 5 seconds" onClick={() => jump(time - 5)}>
+                    −5s
+                  </button>
+                  <button
+                    disabled={!clip || busy}
+                    className="play"
+                    title={playing ? "Pause (Space)" : "Play (Space)"}
+                    onClick={toggle}
+                  >
+                    {playing ? (
+                      <Pause size={24} fill="currentColor" />
+                    ) : (
+                      <Play size={24} fill="currentColor" />
+                    )}
+                  </button>
+                  <button
+                    title="Forward 5 seconds"
+                    onClick={() => jump(time + 5)}
+                  >
+                    +5s
+                  </button>
+                  <button title="Stop (Esc)" onClick={stop}>
+                    <Square fill="currentColor" size={16} />
+                  </button>
+                </div>
+                <div className="volume">
+                  <button
+                    title="Toggle mute (M)"
+                    onClick={() => sound(volume ? 0 : lastVol.current)}
+                  >
+                    {volume ? <Volume2 /> : <VolumeX />}
+                  </button>
+                  <input
+                    type="range"
+                    aria-label="Volume"
+                    value={volume}
+                    style={{
+                      background:
+                        "linear-gradient(90deg,#b69aff " +
+                        volume +
+                        "%,#42424f " +
+                        volume +
+                        "%)",
+                    }}
+                    onChange={(e) => sound(+e.target.value)}
+                  />
+                  <code>{volume}%</code>
+                </div>
+              </div>
+            </article>
+          </main>
+        )}
+      </div>
       <footer>
         <em />
         {busy

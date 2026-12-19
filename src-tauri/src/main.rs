@@ -231,6 +231,7 @@ fn main() {
             recorder::record,
             recorder::meter,
             recorder::inputs,
+            recorder::recording_library,
             recorder::recent
         ])
         .run(tauri::generate_context!())

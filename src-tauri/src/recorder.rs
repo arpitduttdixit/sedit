@@ -78,40 +78,83 @@ pub async fn recent(app: tauri::AppHandle) -> Result<Vec<String>> {
         .map_err(|e| e.to_string())?
 }
 
-fn recent_in(root: &std::path::Path) -> Result<Vec<String>> {
+#[derive(serde::Serialize)]
+pub struct RecordingFolder {
+    date: Option<String>,
+    files: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn recording_library(app: tauri::AppHandle) -> Result<Vec<RecordingFolder>> {
+    let root = folder(&app)?;
+    tauri::async_runtime::spawn_blocking(move || library_in(&root))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn audio_files(dir: &std::path::Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "wav" | "mp3" | "flac"))
+        {
+            files.push(path.to_string_lossy().into_owned());
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(files)
+}
+
+fn library_in(root: &std::path::Path) -> Result<Vec<RecordingFolder>> {
     if !root.exists() {
         return Ok(vec![]);
     }
-    let mut dirs = vec![root.to_owned()];
-    let mut takes = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
+    let mut groups = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir()
+            && name.len() == 10
+            && chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d").is_ok()
         {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if kind.is_dir()
-                && dir == root
-                && name.len() == 10
-                && chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d").is_ok()
-            {
-                dirs.push(entry.path());
-            } else if kind.is_file() && name.starts_with("Take ") && name.ends_with(".wav") {
-                takes.push((name.into_owned(), entry.path()));
-            }
+            groups.push(RecordingFolder {
+                date: Some(name),
+                files: audio_files(&entry.path())?,
+            });
         }
     }
-    // Timestamped names keep pre-folder recordings in the same timeline.
-    takes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    Ok(takes
+    groups.sort_unstable_by(|a, b| b.date.cmp(&a.date));
+    let older = audio_files(root)?;
+    if !older.is_empty() {
+        groups.push(RecordingFolder {
+            date: None,
+            files: older,
+        });
+    }
+    Ok(groups)
+}
+
+fn recent_in(root: &std::path::Path) -> Result<Vec<String>> {
+    let mut takes: Vec<_> = library_in(root)?
         .into_iter()
-        .take(20)
-        .map(|(_, p)| p.to_string_lossy().into_owned())
-        .collect())
+        .flat_map(|group| group.files)
+        .filter_map(|path| {
+            let name = std::path::Path::new(&path)
+                .file_name()?
+                .to_str()?
+                .to_owned();
+            (name.starts_with("Take ") && name.ends_with(".wav")).then_some((name, path))
+        })
+        .collect();
+    takes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(takes.into_iter().take(20).map(|(_, path)| path).collect())
 }
 
 fn take_path(
@@ -449,5 +492,38 @@ fn discard_saved_accepts_managed_takes_and_rejects_other_files() {
     discard_saved(&library, &legacy).unwrap();
     assert!(outside.exists());
     assert!(imported.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn library_lists_all_supported_audio_in_date_folders_and_root() {
+    let root = std::env::temp_dir().join(format!(
+        "sedit-library-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let today = root.join("2026-12-20");
+    let yesterday = root.join("2026-12-19");
+    let unrelated = root.join("other");
+    for dir in [&today, &yesterday, &unrelated] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for i in 0..25 {
+        std::fs::write(today.join(format!("Take {i:04}.wav")), []).unwrap();
+    }
+    std::fs::write(today.join("guitar.MP3"), []).unwrap();
+    std::fs::write(today.join("notes.txt"), []).unwrap();
+    std::fs::write(yesterday.join("song.flac"), []).unwrap();
+    std::fs::write(unrelated.join("hidden.wav"), []).unwrap();
+    std::fs::write(root.join("Take 0000.wav"), []).unwrap();
+    let groups = library_in(&root).unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].date.as_deref(), Some("2026-12-20"));
+    assert_eq!(groups[0].files.len(), 26);
+    assert_eq!(groups[1].date.as_deref(), Some("2026-12-19"));
+    assert_eq!(groups[1].files.len(), 1);
+    assert_eq!(groups[2].date, None);
+    assert_eq!(groups[2].files.len(), 1);
+    assert_eq!(recent_in(&root).unwrap().len(), 20);
     std::fs::remove_dir_all(root).unwrap();
 }
