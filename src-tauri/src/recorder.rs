@@ -14,6 +14,7 @@ type Result<T> = std::result::Result<T, String>;
 pub struct Recorder {
     pub active: AtomicBool,
     pub stop: AtomicBool,
+    discard: AtomicBool,
     paused: AtomicBool,
     failed: AtomicBool,
     peak: AtomicU32,
@@ -22,13 +23,53 @@ pub struct Recorder {
     result: Mutex<(String, String)>,
 }
 pub type Mic = Arc<Recorder>;
-fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
+pub fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
     Ok(app
         .path()
         .audio_dir()
         .map_err(|e| e.to_string())?
         .join("SEDIT"))
 }
+// Only recordings created in SEDIT's own dated or legacy folder may be discarded.
+pub fn managed_take(root: &std::path::Path, path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(stamp) = name
+        .strip_prefix("Take ")
+        .and_then(|name| name.strip_suffix(".wav"))
+    else {
+        return false;
+    };
+    if stamp.parse::<i64>().is_err() {
+        return false;
+    }
+    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let (Ok(root), Some(parent)) = (root.canonicalize(), path.parent()) else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    parent == root
+        || (parent.parent() == Some(root.as_path())
+            && parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.len() == 10 && chrono::NaiveDate::parse_from_str(name, "%Y-%m-%d").is_ok()
+                }))
+}
+
+pub fn discard_saved(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    if !managed_take(root, path) {
+        return Err("Only recordings saved by SEDIT can be discarded.".into());
+    }
+    std::fs::remove_file(path).map_err(|e| format!("Could not discard recording: {e}"))
+}
+
 #[tauri::command]
 pub async fn recent(app: tauri::AppHandle) -> Result<Vec<String>> {
     let dir = folder(&app)?;
@@ -103,9 +144,17 @@ pub fn meter(
     mic: State<Mic>,
     pause: Option<bool>,
     stop: Option<bool>,
+    discard: Option<bool>,
 ) -> (bool, f64, f32, String, String) {
     if let Some(b) = pause {
         mic.paused.store(b, SeqCst)
+    }
+    if discard == Some(true) {
+        let result = mic.result.lock().unwrap();
+        if mic.active.load(SeqCst) && result.0.is_empty() {
+            mic.discard.store(true, SeqCst);
+            mic.stop.store(true, SeqCst);
+        }
     }
     if stop == Some(true) {
         mic.stop.store(true, SeqCst)
@@ -126,6 +175,7 @@ pub async fn record(app: tauri::AppHandle, mic: State<'_, Mic>, device: String) 
         return Err("Already recording.".into());
     }
     mic.stop.store(false, SeqCst);
+    mic.discard.store(false, SeqCst);
     mic.paused.store(false, SeqCst);
     mic.failed.store(false, SeqCst);
     mic.peak.store(0, SeqCst);
@@ -247,11 +297,16 @@ fn drain<T>(
         thread::sleep(Duration::from_millis(10));
     }
     file.finalize().map_err(|e| e.to_string())?;
+    let mut result = mic.result.lock().unwrap();
+    if mic.discard.load(SeqCst) {
+        std::fs::remove_file(&path).map_err(|e| format!("Could not discard recording: {e}"))?;
+        return Ok(());
+    }
     if count == 0 {
         let _ = std::fs::remove_file(path);
         return Err("No audio received. Check your microphone and try again.".into());
     }
-    mic.result.lock().unwrap().0 = path.to_string_lossy().into_owned();
+    result.0 = path.to_string_lossy().into_owned();
     if mic.failed.load(SeqCst) {
         return Err("Input interrupted. The captured audio was saved.".into());
     }
@@ -337,5 +392,62 @@ fn takes_follow_local_midnight_and_include_legacy_files() {
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn discard_removes_only_the_current_take() {
+    let root = std::env::temp_dir().join(format!(
+        "sedit-discard-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let existing = root.join("Take 1000.wav");
+    std::fs::write(&existing, b"previous take").unwrap();
+
+    for paused in [false, true] {
+        let mic = Mic::default();
+        let (mut tx, rx) = rtrb::RingBuffer::new(48000);
+        let path = root.join("Take 2000.wav");
+        accept(&mic, &mut tx, 1, &[0.5; 128]);
+        mic.paused.store(paused, SeqCst);
+        mic.discard.store(true, SeqCst);
+        mic.stop.store(true, SeqCst);
+        drain(&mic, path.clone(), 48000, 1, rx, tx).unwrap();
+        assert!(!path.exists());
+        assert!(mic.result.lock().unwrap().0.is_empty());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"previous take");
+        assert_eq!(recent_in(&root).unwrap().len(), 1);
+    }
+    std::fs::remove_file(existing).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn discard_saved_accepts_managed_takes_and_rejects_other_files() {
+    let root = std::env::temp_dir().join(format!(
+        "sedit-review-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let library = root.join("SEDIT");
+    let day = library.join("2026-12-20");
+    std::fs::create_dir_all(&day).unwrap();
+    let take = day.join("Take 1000.wav");
+    let legacy = library.join("Take 2000.wav");
+    let imported = day.join("song.wav");
+    let outside = root.join("Take 3000.wav");
+    for path in [&take, &legacy, &imported, &outside] {
+        std::fs::write(path, b"audio").unwrap();
+    }
+    assert!(discard_saved(&library, &outside).is_err());
+    assert!(discard_saved(&library, &imported).is_err());
+    discard_saved(&library, &take).unwrap();
+    assert!(!take.exists());
+    assert!(legacy.exists());
+    discard_saved(&library, &legacy).unwrap();
+    assert!(outside.exists());
+    assert!(imported.exists());
     std::fs::remove_dir_all(root).unwrap();
 }

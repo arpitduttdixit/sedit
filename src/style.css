@@ -582,3 +582,12 @@ footer {
     gap: 10px;
   }
 }
+
+.actions .discard {
+  color: #ff99ad;
+  background: transparent;
+  border: 1px solid #69404b;
+}
+.actions .discard:hover:not(:disabled) {
+  background: #38232b;
+}

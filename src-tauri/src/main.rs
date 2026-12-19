@@ -17,6 +17,7 @@ use tauri::State;
 #[derive(Default)]
 struct Player {
     audio: Option<Arc<Clip>>,
+    source: Option<std::path::PathBuf>,
     closed: AtomicBool,
     pos: AtomicU64,
     playing: AtomicBool,
@@ -32,6 +33,7 @@ struct Info {
     rate: u32,
     channels: usize,
     peaks: Vec<f32>,
+    discardable: bool,
 }
 
 #[tauri::command]
@@ -54,7 +56,18 @@ fn unload(session: State<Session>) {
     *current = Arc::default();
 }
 #[tauri::command]
+fn discard_take(app: tauri::AppHandle, session: State<Session>) -> Result<(), String> {
+    let mut current = session.lock().unwrap();
+    let path = current.source.as_ref().ok_or("Open a recording first.")?;
+    current.playing.store(false, SeqCst);
+    recorder::discard_saved(&recorder::folder(&app)?, path)?;
+    current.closed.store(true, SeqCst);
+    *current = Arc::default();
+    Ok(())
+}
+#[tauri::command]
 async fn load(
+    app: tauri::AppHandle,
     path: String,
     clean: bool,
     start: f64,
@@ -75,10 +88,12 @@ async fn load(
         rate: clip.rate,
         channels: clip.channels,
         peaks: clip.peaks(),
+        discardable: recorder::folder(&app).is_ok_and(|root| recorder::managed_take(&root, p)),
     };
     let clip = Arc::new(clip);
     let player = Arc::new(Player {
         audio: Some(clip.clone()),
+        source: Some(p.to_owned()),
         ..Default::default()
     });
     player.volume.store(75, SeqCst);
@@ -212,6 +227,7 @@ fn main() {
             control,
             save_wav,
             unload,
+            discard_take,
             recorder::record,
             recorder::meter,
             recorder::inputs,

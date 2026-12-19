@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { open, save as saveDialog, confirm } from "@tauri-apps/plugin-dialog";
 import {
   AudioLines,
   ArrowLeft,
@@ -26,6 +26,7 @@ import {
   X,
   Music2,
   Upload,
+  Trash2,
 } from "lucide-react";
 import "@fontsource-variable/manrope";
 import "./style.css";
@@ -35,6 +36,7 @@ type Info = {
   rate: number;
   channels: number;
   peaks: number[];
+  discardable: boolean;
 };
 function clock(t: number, ms = false) {
   const n = Math.round(t * 1000);
@@ -120,8 +122,11 @@ function App() {
     [device, select] = useState(""),
     [devices, inputs] = useState<string[]>([]),
     [recent, list] = useState<string[]>([]),
+    [recordingScreen, setRecordingScreen] = useState(false),
     [recording, rec] = useState(false),
     [paused, pause] = useState(false),
+    [micReady, setMicReady] = useState(false),
+    [finishing, setFinishing] = useState<"save" | "discard" | null>(null),
     [elapsed, elapsedSet] = useState(0),
     [peaks, historySet] = useState<number[]>([]),
     [clipped, clipWarn] = useState(false),
@@ -160,7 +165,10 @@ function App() {
     capturing.current = true;
     warn("");
     notify("");
+    setRecordingScreen(true);
     rec(true);
+    setMicReady(false);
+    setFinishing(null);
     pause(false);
     elapsedSet(0);
     historySet([]);
@@ -175,26 +183,85 @@ function App() {
       const result = await invoke<Reading>("meter");
       capturing.current = false;
       rec(false);
+      setFinishing(null);
+      setMicReady(false);
       if (result[3]) {
+        setRecordingScreen(false);
         await load(result[3]);
         notify(
           "Original saved in ~/Music/SEDIT/" + result[3].split("/").at(-2),
         );
+      } else {
+        pause(false);
+        elapsedSet(0);
+        historySet([]);
+        clipWarn(false);
       }
       if (problem) warn(problem);
     }
   }
   useEffect(() => {
     if (!recording) return;
+    let cancelled = false;
     const id = setInterval(async () => {
       const [active, t, v] = await invoke<Reading>("meter");
-      if (!active) return;
+      if (cancelled || !active || !capturing.current) return;
+      setMicReady(true);
       elapsedSet(t);
       if (v >= 0.995) clipWarn(true);
       if (!paused) historySet((old) => [...old.slice(-119), v]);
     }, 50);
-    return () => clearInterval(id);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
   }, [recording, paused]);
+  async function finishRecording(action: "save" | "discard") {
+    if (finishing || !micReady) return;
+    setFinishing(action);
+    try {
+      await invoke(
+        "meter",
+        action === "discard" ? { discard: true } : { stop: true },
+      );
+    } catch (e) {
+      setFinishing(null);
+      warn(String(e));
+    }
+  }
+  async function discardTake() {
+    if (!clip?.discardable || lock.current || capturing.current) return;
+    lock.current = true;
+    loading(true);
+    try {
+      await control({ play: false });
+      if (
+        !(await confirm("Delete this saved recording? This cannot be undone.", {
+          title: "Discard take",
+          kind: "warning",
+        }))
+      )
+        return;
+      await invoke("discard_take");
+      edits.current.delete(path);
+      if (lastPath.current === path) lastPath.current = "";
+      set(undefined);
+      source("");
+      pause(false);
+      elapsedSet(0);
+      historySet([]);
+      clipWarn(false);
+      warn("");
+      notify("");
+      setRecordingScreen(true);
+      refresh();
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      lock.current = false;
+      loading(false);
+    }
+  }
   async function save() {
     if (!clip || lock.current) return;
     lock.current = true;
@@ -292,6 +359,9 @@ function App() {
   }
   useEffect(() => {
     refresh();
+  }, []);
+  useEffect(() => {
+    if (recordingScreen) return;
     const sub = getCurrentWebview().onDragDropEvent(({ payload: p }) => {
       if (capturing.current) return;
       hover(p.type === "enter" || p.type === "over");
@@ -300,7 +370,7 @@ function App() {
     return () => {
       void sub.then((off) => off());
     };
-  }, []);
+  }, [recordingScreen]);
   useEffect(() => {
     if (!playing) return;
     const id = setInterval(() => void control(), 33);
@@ -308,7 +378,7 @@ function App() {
   }, [playing]);
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (help.current?.open || busy || recording) return;
+      if (help.current?.open || busy || recordingScreen) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "o") {
         e.preventDefault();
         void pick();
@@ -353,7 +423,7 @@ function App() {
           alt=""
         />
         SEDIT
-        {clip && !recording && (
+        {clip && !recordingScreen && (
           <>
             <button disabled={busy} onClick={home}>
               <ArrowLeft />
@@ -363,10 +433,22 @@ function App() {
               <Mic />
               New take
             </button>
+            {clip.discardable && (
+              <button className="redtext" disabled={busy} onClick={discardTake}>
+                <Trash2 />
+                Discard take
+              </button>
+            )}
           </>
         )}
+        {recordingScreen && !recording && (
+          <button onClick={() => setRecordingScreen(false)}>
+            <ArrowLeft />
+            Back
+          </button>
+        )}
         <div className="fill" />
-        {!recording && (
+        {!recordingScreen && (
           <button
             title="Keyboard shortcuts"
             onClick={() => help.current?.showModal()}
@@ -375,7 +457,7 @@ function App() {
             Shortcuts
           </button>
         )}
-        {clip && !recording && (
+        {clip && !recordingScreen && (
           <>
             <button disabled={busy} onClick={pick}>
               <FolderOpen />
@@ -388,11 +470,21 @@ function App() {
           </>
         )}
       </header>
-      {recording ? (
+      {recordingScreen ? (
         <main className="studio tracking">
           <div className="status">
             <em />
-            {paused ? "Paused" : elapsed ? "Recording" : "Starting microphone…"}
+            {!recording
+              ? "Ready to record"
+              : finishing === "discard"
+                ? "Discarding…"
+                : finishing === "save"
+                  ? "Saving…"
+                  : paused
+                    ? "Paused"
+                    : elapsed
+                      ? "Recording"
+                      : "Starting microphone…"}
           </div>
           <h2>{clock(elapsed, true)}</h2>
           <div className="scope">
@@ -443,23 +535,41 @@ function App() {
                 : "Aim for peaks between −18 and −6 dBFS."}
           </div>
           <div className="actions">
-            <button
-              disabled={!elapsed}
-              onClick={() => {
-                void invoke("meter", { pause: !paused });
-                pause(!paused);
-              }}
-            >
-              {paused ? <Play /> : <Pause />}
-              {paused ? "Resume" : "Pause"}
-            </button>
-            <button
-              className="record"
-              onClick={() => invoke("meter", { stop: true })}
-            >
-              <Square fill="currentColor" />
-              Stop & save
-            </button>
+            {!recording ? (
+              <button className="record" onClick={start}>
+                <span className="dot" />
+                Start recording
+              </button>
+            ) : (
+              <>
+                <button
+                  disabled={!elapsed || !!finishing}
+                  onClick={() => {
+                    void invoke("meter", { pause: !paused });
+                    pause(!paused);
+                  }}
+                >
+                  {paused ? <Play /> : <Pause />}
+                  {paused ? "Resume" : "Pause"}
+                </button>
+                <button
+                  className="record"
+                  disabled={!micReady || !!finishing}
+                  onClick={() => finishRecording("save")}
+                >
+                  <Square fill="currentColor" />
+                  Stop & save
+                </button>
+                <button
+                  className="discard"
+                  disabled={!micReady || !!finishing}
+                  onClick={() => finishRecording("discard")}
+                >
+                  <Trash2 />
+                  Discard
+                </button>
+              </>
+            )}
           </div>
           <div className="hint">Saving by start date in ~/Music/SEDIT</div>
         </main>
@@ -755,7 +865,7 @@ function App() {
               ? "Playing"
               : notice || "Ready"}
         <div className="fill" />
-        {clip && !recording
+        {clip && !recordingScreen
           ? "Seek on the waveform to trim · Export saves a copy"
           : "Local audio · 24-bit WAV recording"}
       </footer>
