@@ -168,15 +168,9 @@ fn recent_in(root: &std::path::Path) -> Result<Vec<String>> {
     let mut takes: Vec<_> = library_in(root)?
         .into_iter()
         .flat_map(|group| group.files)
-        .filter_map(|path| {
-            let name = std::path::Path::new(&path)
-                .file_name()?
-                .to_str()?
-                .to_owned();
-            (name.starts_with("Take ") && name.ends_with(".wav")).then_some((name, path))
-        })
+        .filter_map(|path| take_timestamp(std::path::Path::new(&path)).map(|stamp| (stamp, path)))
         .collect();
-    takes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    takes.sort_unstable_by(|a, b| b.cmp(a));
     Ok(takes.into_iter().take(20).map(|(_, path)| path).collect())
 }
 

@@ -170,7 +170,50 @@ function App() {
       .catch(() => inputs([]));
   }
   const edits = useRef(new Map<string, [boolean, number, number | null]>());
-  const lastPath = useRef("");
+  const [lastPath, setLastPath] = useState(() => {
+    try {
+      return localStorage.getItem("sedit.lastRecording") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  function rememberPath(file: string) {
+    setLastPath(file);
+    try {
+      if (file) localStorage.setItem("sedit.lastRecording", file);
+      else localStorage.removeItem("sedit.lastRecording");
+    } catch {
+      // Resume still works within the current session when storage is unavailable.
+    }
+  }
+  async function resumeSession() {
+    if (lock.current || capturing.current) return;
+    const candidates = [...new Set([lastPath, ...recent].filter(Boolean))];
+    if (!candidates.length) return;
+    lock.current = true;
+    loading(true);
+    warn("");
+    notify("");
+    try {
+      for (const file of candidates) {
+        try {
+          const [fx, a, b] = edits.current.get(file) ?? [false, 0, null];
+          await loadIntoEditor(file, fx, a, b, false);
+          return;
+        } catch {
+          // The saved recording may have been moved or deleted since the last launch.
+        }
+      }
+      rememberPath("");
+      refresh();
+      warn(
+        "Could not reopen a recording. Choose an audio file or start a new take.",
+      );
+    } finally {
+      lock.current = false;
+      loading(false);
+    }
+  }
   function reopen(file: string) {
     const edit = edits.current.get(file);
     return edit ? load(file, ...edit) : load(file);
@@ -276,7 +319,7 @@ function App() {
       if (!confirmed) return;
       const neighbors = await invoke<string[]>("discard_take");
       edits.current.delete(path);
-      if (lastPath.current === path) lastPath.current = "";
+      if (lastPath === path) rememberPath("");
       set(undefined);
       source("");
       pause(false);
@@ -368,7 +411,7 @@ function App() {
       end: b,
     });
     edits.current.set(path, [fx, a, b]);
-    lastPath.current = path;
+    rememberPath(path);
     set(data);
     setEditorScreen(true);
     source(path);
@@ -673,14 +716,17 @@ function App() {
             <div className="row">
               <h2>Start a session</h2>
               <div className="fill" />
-              {lastPath.current && (
-                <button
-                  disabled={busy}
-                  onClick={() => reopen(lastPath.current)}
-                >
-                  Resume session <ChevronRight />
-                </button>
-              )}
+              <button
+                disabled={busy || (!lastPath && recent.length === 0)}
+                onClick={resumeSession}
+                title={
+                  !lastPath && !recent.length
+                    ? "Record or open audio first"
+                    : "Reopen your previous recording"
+                }
+              >
+                Resume session <ChevronRight />
+              </button>
             </div>
             <div className="cards">
               <div className="card live">
