@@ -92,6 +92,30 @@ function takeName(path: string) {
   const match = file.match(/^Take (\d{13})\.wav$/);
   return match ? "Take · " + new Date(Number(match[1])).toLocaleString() : file;
 }
+function SampleRateSelect({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (rate: number) => void;
+}) {
+  return (
+    <label className="sample-rate-select">
+      <span>Sample rate</span>
+      <select
+        aria-label="Preferred sample rate"
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      >
+        <option value={48000}>48 kHz (recommended)</option>
+        <option value={44100}>44.1 kHz</option>
+        <option value={96000}>96 kHz</option>
+        <option value={16000}>16 kHz</option>
+        <option value={0}>Device default</option>
+      </select>
+    </label>
+  );
+}
 function App() {
   const [clip, set] = useState<Info>(),
     [playing, run] = useState(false),
@@ -124,6 +148,8 @@ function App() {
   }
   const [path, source] = useState(""),
     [device, select] = useState(""),
+    [preferredRate, setPreferredRate] = useState(48000),
+    [actualRate, setActualRate] = useState(0),
     [devices, inputs] = useState<string[]>([]),
     [recent, list] = useState<string[]>([]),
     [library, setLibrary] = useState<RecordingFolder[]>([]),
@@ -145,7 +171,7 @@ function App() {
     [to, right] = useState<number | null>(null),
     [notice, notify] = useState("");
   const capturing = useRef(false);
-  type Reading = [boolean, number, number, string, string];
+  type Reading = [boolean, number, number, string, string, number];
   const libraryRequest = useRef(0);
   async function refreshLibrary() {
     const request = ++libraryRequest.current;
@@ -237,6 +263,7 @@ function App() {
     setRecordingScreen(true);
     rec(true);
     setMicReady(false);
+    setActualRate(0);
     setFinishing(null);
     pause(false);
     elapsedSet(0);
@@ -245,7 +272,7 @@ function App() {
     let problem = "";
     try {
       await control({ play: false });
-      await invoke("record", { device });
+      await invoke("record", { device, requestedRate: preferredRate || null });
     } catch (e) {
       problem = String(e);
     } finally {
@@ -254,6 +281,7 @@ function App() {
       rec(false);
       setFinishing(null);
       setMicReady(false);
+      setActualRate(0);
       if (result[3]) {
         setRecordingScreen(false);
         await load(result[3]);
@@ -274,9 +302,10 @@ function App() {
     if (!recording) return;
     let cancelled = false;
     const id = setInterval(async () => {
-      const [active, t, v] = await invoke<Reading>("meter");
+      const [active, t, v, , , rate] = await invoke<Reading>("meter");
       if (cancelled || !active || !capturing.current) return;
-      setMicReady(true);
+      setActualRate(rate);
+      setMicReady(rate > 0);
       elapsedSet(t);
       if (v >= 0.995) clipWarn(true);
       if (!paused) historySet((old) => [...old.slice(-119), v]);
@@ -645,9 +674,12 @@ function App() {
               <Mic />
               {device || "System default"}
               <div className="fill" />
-              {peaks.at(-1)
-                ? Math.round(20 * Math.log10(peaks.at(-1)!))
-                : "−∞"}{" "}
+              {recording && actualRate > 0 && (
+                <span className="recording-rate">
+                  {actualRate / 1000} kHz · 24-bit
+                </span>
+              )}
+              {peaks.at(-1) ? Math.round(20 * Math.log10(peaks.at(-1)!)) : "−∞"}{" "}
               dBFS
             </div>
             <div className="meter">
@@ -672,6 +704,21 @@ function App() {
                   ? "No signal detected. Check your input."
                   : "Aim for peaks between −18 and −6 dBFS."}
             </div>
+            {recording &&
+              preferredRate > 0 &&
+              actualRate > 0 &&
+              preferredRate !== actualRate && (
+                <p className="hint rate-fallback" role="status">
+                  Requested {preferredRate / 1000} kHz unavailable. Recording at{" "}
+                  {actualRate / 1000} kHz.
+                </p>
+              )}
+            {!recording && (
+              <SampleRateSelect
+                value={preferredRate}
+                onChange={setPreferredRate}
+              />
+            )}
             <div className="actions">
               {!recording ? (
                 <button className="record" onClick={start}>
@@ -754,20 +801,28 @@ function App() {
                     />
                   ))}
                 </svg>
-                <label>
-                  <Mic />
-                  <select
-                    aria-label="Microphone"
-                    value={device}
-                    onChange={(e) => select(e.target.value)}
-                    onFocus={() => void invoke<string[]>("inputs").then(inputs)}
-                  >
-                    <option value="">System default microphone</option>
-                    {devices.map((d, i) => (
-                      <option key={i}>{d}</option>
-                    ))}
-                  </select>
-                </label>
+                <div className="recording-options">
+                  <label>
+                    <Mic />
+                    <select
+                      aria-label="Microphone"
+                      value={device}
+                      onChange={(e) => select(e.target.value)}
+                      onFocus={() =>
+                        void invoke<string[]>("inputs").then(inputs)
+                      }
+                    >
+                      <option value="">System default microphone</option>
+                      {devices.map((d, i) => (
+                        <option key={i}>{d}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <SampleRateSelect
+                    value={preferredRate}
+                    onChange={setPreferredRate}
+                  />
+                </div>
                 <button className="record" disabled={busy} onClick={start}>
                   <span className="dot" />
                   Start recording

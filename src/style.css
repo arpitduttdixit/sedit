@@ -852,3 +852,41 @@ footer {
 .editor-empty .open {
   margin: 10px 0 0;
 }
+
+.recording-options {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  align-items: center;
+  max-width: 100%;
+  z-index: 1;
+}
+.sample-rate-select {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--soft);
+}
+.sample-rate-select select {
+  background: #2b2533;
+  border: 1px solid #4b4058;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.live .sample-rate-select {
+  color: var(--soft);
+}
+.recording-rate {
+  font-size: 12px;
+  color: var(--accent);
+  margin-right: 12px;
+  white-space: nowrap;
+}
+.rate-fallback {
+  color: #ffca83;
+  margin: 0;
+}

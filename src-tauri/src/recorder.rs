@@ -205,7 +205,7 @@ pub fn meter(
     pause: Option<bool>,
     stop: Option<bool>,
     discard: Option<bool>,
-) -> (bool, f64, f32, String, String) {
+) -> (bool, f64, f32, String, String, u32) {
     if let Some(b) = pause {
         mic.paused.store(b, SeqCst)
     }
@@ -227,10 +227,16 @@ pub fn meter(
         f32::from_bits(mic.peak.swap(0, SeqCst)),
         path,
         err,
+        mic.rate.load(SeqCst),
     )
 }
 #[tauri::command]
-pub async fn record(app: tauri::AppHandle, mic: State<'_, Mic>, device: String) -> Result<()> {
+pub async fn record(
+    app: tauri::AppHandle,
+    mic: State<'_, Mic>,
+    device: String,
+    requested_rate: Option<u32>,
+) -> Result<()> {
     if mic.active.swap(true, SeqCst) {
         return Err("Already recording.".into());
     }
@@ -240,20 +246,22 @@ pub async fn record(app: tauri::AppHandle, mic: State<'_, Mic>, device: String) 
     mic.failed.store(false, SeqCst);
     mic.peak.store(0, SeqCst);
     mic.frames.store(0, SeqCst);
+    mic.rate.store(0, SeqCst);
     *mic.result.lock().unwrap() = Default::default();
     let state = mic.inner().clone();
-    let result =
-        tauri::async_runtime::spawn_blocking(move || capture(&state, device, folder(&app)?))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|x| x);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        capture(&state, device, folder(&app)?, requested_rate)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|x| x);
     if let Err(e) = &result {
         mic.result.lock().unwrap().1 = e.clone()
     }
     mic.active.store(false, SeqCst);
     result
 }
-fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
+fn capture(mic: &Mic, device: String, dir: PathBuf, requested_rate: Option<u32>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         extern "C" {
@@ -277,16 +285,53 @@ fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
     if config.sample_format() != cpal::SampleFormat::F32 {
         return Err("Choose a Mac input supporting floating-point audio.".into());
     }
-    let rate = config.sample_rate().0;
+    let native_rate = config.sample_rate().0;
     let stride = config.channels() as usize;
     let channels = stride.min(2);
+    let config: cpal::StreamConfig = config.into();
+    // CPAL verifies nominal rates when opening the selected device. Avoid probing
+    // every supported configuration, which can stall on some macOS devices.
+    let ((stream, rx), rate) = open_preferred_rate(requested_rate, native_rate, |rate| {
+        mic.failed.store(false, SeqCst);
+        mic.peak.store(0, SeqCst);
+        let mut attempt = config.clone();
+        attempt.sample_rate = cpal::SampleRate(rate);
+        start_input(mic, &input, &attempt)
+    })?;
     mic.rate.store(rate, SeqCst);
+    let path = take_path(&dir, chrono::Local::now())?;
+    drain(mic, path, rate, channels, rx, stream)
+}
+
+fn open_preferred_rate<T>(
+    requested_rate: Option<u32>,
+    native_rate: u32,
+    mut open: impl FnMut(u32) -> Result<T>,
+) -> Result<(T, u32)> {
+    let preferred = requested_rate.unwrap_or(native_rate);
+    if !matches!(preferred, 16000 | 44100 | 48000 | 96000) && preferred != native_rate {
+        return Err("Choose a supported sample rate option.".into());
+    }
+    match open(preferred) {
+        Ok(stream) => Ok((stream, preferred)),
+        Err(_) if preferred != native_rate => open(native_rate).map(|stream| (stream, native_rate)),
+        Err(error) => Err(error),
+    }
+}
+
+fn start_input(
+    mic: &Mic,
+    input: &cpal::Device,
+    config: &cpal::StreamConfig,
+) -> Result<(cpal::Stream, rtrb::Consumer<[f32; 2]>)> {
+    let stride = config.channels as usize;
+    let rate = config.sample_rate.0;
     let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize * 2);
     let p = mic.clone();
     let fail = mic.clone();
     let stream = input
         .build_input_stream(
-            &config.into(),
+            config,
             move |data: &[f32], _| {
                 accept(&p, &mut tx, stride, data);
             },
@@ -294,10 +339,10 @@ fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
             None,
         )
         .map_err(|e| e.to_string())?;
-    let path = take_path(&dir, chrono::Local::now())?;
     stream.play().map_err(|e| e.to_string())?;
-    drain(mic, path, rate, channels, rx, stream)
+    Ok((stream, rx))
 }
+
 fn accept(p: &Recorder, tx: &mut rtrb::Producer<[f32; 2]>, stride: usize, data: &[f32]) {
     let channels = stride.min(2);
     if p.paused.load(SeqCst) || p.stop.load(SeqCst) {
@@ -585,4 +630,51 @@ fn discard_selects_previous_across_dates_and_falls_forward_at_oldest() {
     assert!(discard_saved(&root, &files[2]).unwrap().is_empty());
     assert!(today.join("import.wav").exists());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preferred_sample_rate_falls_back_only_when_needed() {
+    let mut attempted = Vec::new();
+    let result = open_preferred_rate(Some(48000), 16000, |rate| {
+        attempted.push(rate);
+        if rate == 48000 {
+            Err("unsupported".into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(result.1, 16000);
+    assert_eq!(attempted, [48000, 16000]);
+    assert_eq!(
+        open_preferred_rate(Some(48000), 16000, |_| Ok(()))
+            .unwrap()
+            .1,
+        48000
+    );
+    assert_eq!(
+        open_preferred_rate(None, 44100, |_| Ok(())).unwrap().1,
+        44100
+    );
+    assert!(
+        open_preferred_rate(Some(96000), 16000, |_| Err::<(), _>("unavailable".into())).is_err()
+    );
+    assert!(open_preferred_rate(Some(99999), 16000, |_| Ok(())).is_err());
+}
+
+#[test]
+fn recording_wav_contains_the_actual_sample_rate() {
+    for rate in [16000, 44100, 48000, 96000] {
+        let mic = Mic::default();
+        let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize);
+        let path =
+            std::env::temp_dir().join(format!("sedit-rate-{}-{rate}.wav", std::process::id()));
+        accept(&mic, &mut tx, 1, &vec![0.1; rate as usize]);
+        mic.stop.store(true, SeqCst);
+        drain(&mic, path.clone(), rate, 1, rx, tx).unwrap();
+        let clip = crate::audio::decode(&path).unwrap();
+        assert_eq!(clip.rate, rate);
+        assert_eq!(clip.frames.len(), rate as usize);
+        std::fs::remove_file(path).unwrap();
+    }
 }
