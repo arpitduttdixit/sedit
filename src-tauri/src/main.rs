@@ -56,14 +56,14 @@ fn unload(session: State<Session>) {
     *current = Arc::default();
 }
 #[tauri::command]
-fn discard_take(app: tauri::AppHandle, session: State<Session>) -> Result<(), String> {
+fn discard_take(app: tauri::AppHandle, session: State<Session>) -> Result<Vec<String>, String> {
     let mut current = session.lock().unwrap();
     let path = current.source.as_ref().ok_or("Open a recording first.")?;
     current.playing.store(false, SeqCst);
-    recorder::discard_saved(&recorder::folder(&app)?, path)?;
+    let neighbors = recorder::discard_saved(&recorder::folder(&app)?, path)?;
     current.closed.store(true, SeqCst);
     *current = Arc::default();
-    Ok(())
+    Ok(neighbors)
 }
 #[tauri::command]
 async fn load(

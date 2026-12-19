@@ -30,18 +30,18 @@ pub fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
         .map_err(|e| e.to_string())?
         .join("SEDIT"))
 }
+fn take_timestamp(path: &std::path::Path) -> Option<i64> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("Take ")?
+        .strip_suffix(".wav")?
+        .parse()
+        .ok()
+}
+
 // Only recordings created in SEDIT's own dated or legacy folder may be discarded.
 pub fn managed_take(root: &std::path::Path, path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Some(stamp) = name
-        .strip_prefix("Take ")
-        .and_then(|name| name.strip_suffix(".wav"))
-    else {
-        return false;
-    };
-    if stamp.parse::<i64>().is_err() {
+    if take_timestamp(path).is_none() {
         return false;
     }
     if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
@@ -63,11 +63,34 @@ pub fn managed_take(root: &std::path::Path, path: &std::path::Path) -> bool {
                 }))
 }
 
-pub fn discard_saved(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
+pub fn discard_saved(root: &std::path::Path, path: &std::path::Path) -> Result<Vec<String>> {
     if !managed_take(root, path) {
         return Err("Only recordings saved by SEDIT can be discarded.".into());
     }
-    std::fs::remove_file(path).map_err(|e| format!("Could not discard recording: {e}"))
+    let selected = path.canonicalize().map_err(|e| e.to_string())?;
+    let mut takes: Vec<_> = library_in(root)?
+        .into_iter()
+        .flat_map(|group| group.files)
+        .filter_map(|file| take_timestamp(std::path::Path::new(&file)).map(|stamp| (stamp, file)))
+        .collect();
+    // Use numeric capture timestamps across both daily folders and legacy root files.
+    takes.sort_unstable();
+    let index = takes
+        .iter()
+        .position(|(_, file)| {
+            std::path::Path::new(file)
+                .canonicalize()
+                .is_ok_and(|candidate| candidate == selected)
+        })
+        .ok_or("Could not locate the selected recording in the library.")?;
+    let neighbors = takes[..index]
+        .iter()
+        .rev()
+        .chain(takes[index + 1..].iter())
+        .map(|(_, file)| file.clone())
+        .collect();
+    std::fs::remove_file(path).map_err(|e| format!("Could not discard recording: {e}"))?;
+    Ok(neighbors)
 }
 
 #[tauri::command]
@@ -525,5 +548,47 @@ fn library_lists_all_supported_audio_in_date_folders_and_root() {
     assert_eq!(groups[2].date, None);
     assert_eq!(groups[2].files.len(), 1);
     assert_eq!(recent_in(&root).unwrap().len(), 20);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn discard_selects_previous_across_dates_and_falls_forward_at_oldest() {
+    let root = std::env::temp_dir().join(format!(
+        "sedit-neighbors-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let today = root.join("2026-12-20");
+    let yesterday = root.join("2026-12-19");
+    let gap = root.join("2026-12-18");
+    for dir in [&today, &yesterday, &gap] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let files = [
+        root.join("Take 99.wav"),
+        yesterday.join("Take 100.wav"),
+        yesterday.join("Take 110.wav"),
+        today.join("Take 120.wav"),
+        today.join("Take 130.wav"),
+    ];
+    for file in &files {
+        std::fs::write(file, []).unwrap();
+    }
+    std::fs::write(today.join("import.wav"), []).unwrap();
+    let names = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&i| files[i].to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        discard_saved(&root, &files[4]).unwrap(),
+        names(&[3, 2, 1, 0])
+    );
+    assert_eq!(discard_saved(&root, &files[3]).unwrap(), names(&[2, 1, 0]));
+    assert_eq!(discard_saved(&root, &files[1]).unwrap(), names(&[0, 2]));
+    assert_eq!(discard_saved(&root, &files[0]).unwrap(), names(&[2]));
+    assert!(discard_saved(&root, &files[2]).unwrap().is_empty());
+    assert!(today.join("import.wav").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -274,7 +274,7 @@ function App() {
         discardCancel.current?.focus();
       });
       if (!confirmed) return;
-      await invoke("discard_take");
+      const neighbors = await invoke<string[]>("discard_take");
       edits.current.delete(path);
       if (lastPath.current === path) lastPath.current = "";
       set(undefined);
@@ -294,6 +294,16 @@ function App() {
       loop(false);
       setLibraryOpen(true);
       refresh();
+      for (const file of neighbors) {
+        try {
+          const [fx, a, b] = edits.current.get(file) ?? [false, 0, null];
+          await loadIntoEditor(file, fx, a, b, false);
+          return;
+        } catch {
+          // A recording may have been moved or damaged since the library was scanned.
+        }
+      }
+      if (neighbors.length) warn("Could not open the remaining recordings.");
     } catch (e) {
       warn(String(e));
     } finally {
@@ -335,40 +345,49 @@ function App() {
     warn("");
     notify("");
     try {
-      await control({ play: false });
-      const data = await invoke<Info>("load", {
-        path,
-        clean: fx,
-        start: a,
-        end: b,
-      });
-      edits.current.set(path, [fx, a, b]);
-      lastPath.current = path;
-      set(data);
-      setEditorScreen(true);
-      source(path);
-      enhance(fx);
-      left(a);
-      right(b);
-      scale(1);
-      if (keep) {
-        await control({
-          volume,
-          repeat,
-          seek: Math.min(time, data.duration),
-          play: playing,
-        });
-      } else {
-        loop(false);
-        vol(75);
-        lastVol.current = 75;
-        tick(0);
-      }
+      await loadIntoEditor(path, fx, a, b, keep);
     } catch (e) {
       warn(String(e));
     } finally {
       loading(false);
       lock.current = false;
+    }
+  }
+  async function loadIntoEditor(
+    path: string,
+    fx: boolean,
+    a: number,
+    b: number | null,
+    keep: boolean,
+  ) {
+    await control({ play: false });
+    const data = await invoke<Info>("load", {
+      path,
+      clean: fx,
+      start: a,
+      end: b,
+    });
+    edits.current.set(path, [fx, a, b]);
+    lastPath.current = path;
+    set(data);
+    setEditorScreen(true);
+    source(path);
+    enhance(fx);
+    left(a);
+    right(b);
+    scale(1);
+    if (keep) {
+      await control({
+        volume,
+        repeat,
+        seek: Math.min(time, data.duration),
+        play: playing,
+      });
+    } else {
+      loop(false);
+      vol(75);
+      lastVol.current = 75;
+      tick(0);
     }
   }
   async function pick() {
@@ -766,13 +785,17 @@ function App() {
                 <div className="editor-empty-icon">
                   <AudioLines />
                 </div>
-                <h2>No recording selected</h2>
-                <p>
-                  Choose a recording from the sidebar or open an audio file.
-                </p>
-                <button className="open" disabled={busy} onClick={pick}>
-                  <FolderOpen /> Open audio
-                </button>
+                <h2>{busy ? "Opening recording…" : "No recording selected"}</h2>
+                {!busy && (
+                  <>
+                    <p>
+                      Choose a recording from the sidebar or open an audio file.
+                    </p>
+                    <button className="open" onClick={pick}>
+                      <FolderOpen /> Open audio
+                    </button>
+                  </>
+                )}
               </article>
             ) : (
               <>
