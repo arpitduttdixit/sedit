@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tauri::{Manager, State};
 type Result<T> = std::result::Result<T, String>;
@@ -30,24 +30,56 @@ fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
         .join("SEDIT"))
 }
 #[tauri::command]
-pub fn recent(app: tauri::AppHandle) -> Result<Vec<String>> {
+pub async fn recent(app: tauri::AppHandle) -> Result<Vec<String>> {
     let dir = folder(&app)?;
-    if !dir.exists() {
+    tauri::async_runtime::spawn_blocking(move || recent_in(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn recent_in(root: &std::path::Path) -> Result<Vec<String>> {
+    if !root.exists() {
         return Ok(vec![]);
     }
-    let mut paths: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter(|x| {
-            x.file_name().to_string_lossy().starts_with("Take ")
-                && x.path().extension().is_some_and(|x| x == "wav")
-        })
-        .map(|x| x.path().to_string_lossy().into_owned())
-        .collect();
-    paths.sort_unstable();
-    paths.reverse();
-    paths.truncate(20);
-    Ok(paths)
+    let mut dirs = vec![root.to_owned()];
+    let mut takes = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir()
+                && dir == root
+                && name.len() == 10
+                && chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d").is_ok()
+            {
+                dirs.push(entry.path());
+            } else if kind.is_file() && name.starts_with("Take ") && name.ends_with(".wav") {
+                takes.push((name.into_owned(), entry.path()));
+            }
+        }
+    }
+    // Timestamped names keep pre-folder recordings in the same timeline.
+    takes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(takes
+        .into_iter()
+        .take(20)
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .collect())
+}
+
+fn take_path(
+    root: &std::path::Path,
+    start: chrono::DateTime<impl chrono::TimeZone>,
+) -> Result<PathBuf> {
+    let folder = root.join(start.date_naive().to_string());
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    Ok(folder.join(format!("Take {}.wav", start.timestamp_millis())))
 }
 #[tauri::command]
 pub async fn inputs() -> Vec<String> {
@@ -139,12 +171,6 @@ fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
     let stride = config.channels() as usize;
     let channels = stride.min(2);
     mic.rate.store(rate, SeqCst);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let path = dir.join(format!("Take {stamp}.wav"));
     let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize * 2);
     let p = mic.clone();
     let fail = mic.clone();
@@ -158,6 +184,7 @@ fn capture(mic: &Mic, device: String, dir: PathBuf) -> Result<()> {
             None,
         )
         .map_err(|e| e.to_string())?;
+    let path = take_path(&dir, chrono::Local::now())?;
     stream.play().map_err(|e| e.to_string())?;
     drain(mic, path, rate, channels, rx, stream)
 }
@@ -280,4 +307,35 @@ fn paused_samples_are_skipped_and_stop_saves_the_tail() {
     assert_eq!(audio.frames.len(), 48032);
     assert!((audio.frames[23999][0] - 0.1).abs() < 0.0001);
     assert!((audio.frames[24000][0] + 0.6).abs() < 0.0001);
+}
+
+#[test]
+fn takes_follow_local_midnight_and_include_legacy_files() {
+    use chrono::{DateTime, Duration};
+    let root = std::env::temp_dir().join(format!(
+        "sedit-calendar-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let t = DateTime::parse_from_rfc3339("2026-12-20T23:59:58+05:30").unwrap();
+    let first = take_path(&root, t).unwrap();
+    let second = take_path(&root, t + Duration::seconds(1)).unwrap();
+    let next = take_path(&root, t + Duration::seconds(2)).unwrap();
+    assert_eq!(first.parent().unwrap(), root.join("2026-12-20"));
+    assert_eq!(first.parent(), second.parent());
+    assert_eq!(next.parent().unwrap(), root.join("2026-12-21"));
+    let old = root.join("Take 1700000000000.wav");
+    let files = [next, second, first, old];
+    for f in &files {
+        std::fs::File::create_new(f).unwrap();
+    }
+    assert_eq!(
+        recent_in(&root).unwrap(),
+        files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

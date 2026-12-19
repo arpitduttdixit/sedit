@@ -1,9 +1,9 @@
-# SEDIT 0.2.0
+# SEDIT 0.2.1
 
 Offline macOS recording and editing for voice and guitar.
 
 1. Select an input and choose **Start recording**. Grant microphone access when prompted. Watch the meter while playing. If the clipping warning appears, reduce the microphone gain.
-2. Pause and resume as needed. **Stop & save** opens the take in the editor. Original 24-bit WAV files stay in ~/Music/SEDIT. Home shows the last 20 takes.
+2. Pause and resume as needed. **Stop & save** opens the take in the editor. Original 24-bit WAV files go into `~/Music/SEDIT/YYYY-MM-DD/` using the local date when recording starts. Older takes in the parent folder remain available. Home shows the last 20 takes.
 3. To work on an existing take instead, open or drop a mono or stereo PCM WAV, MP3 or FLAC file.
 4. Click the waveform and choose **Set start here** or **Set end here** to keep the desired section. Toggle **Clean up** during playback to compare. It rolls off low rumble and reduces background sound during quiet gaps. It cannot restore clipped peaks or isolate vocals.
 5. **Export WAV** creates a separate file. Choose an unused name. Volume, mute and loop affect monitoring only. Resume session restores edits during this run. Export before quitting to keep edits. Reset edits reloads the original.

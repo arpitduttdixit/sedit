@@ -177,7 +177,9 @@ function App() {
       rec(false);
       if (result[3]) {
         await load(result[3]);
-        notify("Original saved in ~/Music/SEDIT");
+        notify(
+          "Original saved in ~/Music/SEDIT/" + result[3].split("/").at(-2),
+        );
       }
       if (problem) warn(problem);
     }
@@ -459,7 +461,7 @@ function App() {
               Stop & save
             </button>
           </div>
-          <div className="hint">Saving to ~/Music/SEDIT</div>
+          <div className="hint">Saving by start date in ~/Music/SEDIT</div>
         </main>
       ) : !clip ? (
         <main className="studio">
