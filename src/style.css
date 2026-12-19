@@ -758,3 +758,97 @@ footer {
     display: none;
   }
 }
+
+.discard-dialog {
+  width: min(420px, calc(100% - 32px));
+  max-width: 420px;
+  padding: 28px;
+  border-color: #45404f;
+  box-shadow: 0 24px 80px #0009;
+  color: #f4f3fa;
+}
+.discard-dialog::backdrop {
+  background: #09080dbb;
+}
+.discard-dialog-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 18px;
+  color: #ff99ad;
+  background: #402733;
+  border-radius: 12px;
+}
+.discard-dialog-icon svg {
+  width: 23px;
+  height: 23px;
+}
+.discard-dialog h2 {
+  font-size: 22px;
+  letter-spacing: -0.5px;
+  margin-bottom: 12px;
+}
+.discard-dialog p {
+  line-height: 1.6;
+  margin: 8px 0;
+}
+.discard-dialog .discard-dialog-take {
+  font-weight: 700;
+  color: #e5dff0;
+  overflow-wrap: anywhere;
+}
+.discard-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 25px;
+}
+.discard-dialog-actions button {
+  padding: 11px 20px;
+  border-radius: 9px;
+  font-weight: 750;
+  font-size: 13px;
+}
+.discard-cancel {
+  border: 1px solid #45404f;
+  background: #2b2934;
+  color: #e5dff0;
+}
+.discard-dialog-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.editor-empty {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  margin-top: 24px;
+  padding: 24px;
+  gap: 12px;
+}
+.editor-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  background: #302845;
+  color: var(--accent);
+  border-radius: 16px;
+}
+.editor-empty-icon svg {
+  width: 28px;
+  height: 28px;
+}
+.editor-empty h2 {
+  font-size: 24px;
+  letter-spacing: -0.5px;
+}
+.editor-empty p {
+  margin: 0;
+  color: var(--soft);
+}
+.editor-empty .open {
+  margin: 10px 0 0;
+}
