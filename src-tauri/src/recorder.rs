@@ -291,7 +291,7 @@ fn capture(mic: &Mic, device: String, dir: PathBuf, requested_rate: Option<u32>)
     let config: cpal::StreamConfig = config.into();
     // CPAL verifies nominal rates when opening the selected device. Avoid probing
     // every supported configuration, which can stall on some macOS devices.
-    let ((stream, rx), rate) = open_preferred_rate(requested_rate, native_rate, |rate| {
+    let ((stream, rx, rate), _) = open_preferred_rate(requested_rate, native_rate, |rate| {
         mic.failed.store(false, SeqCst);
         mic.peak.store(0, SeqCst);
         let mut attempt = config.clone();
@@ -319,20 +319,95 @@ fn open_preferred_rate<T>(
     }
 }
 
+// Core Audio can deliver frames at a different rate than the stream configuration
+// after switching a Bluetooth headset between listening and microphone modes.
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+const RATE_TIMEOUT: Duration = Duration::from_secs(4);
+const COMMON_SAMPLE_RATES: [u32; 12] = [
+    8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 192000,
+];
+
+fn identify_rate(frames: usize, elapsed: Duration, configured: u32) -> Option<u32> {
+    let measured = frames as f64 / elapsed.as_secs_f64();
+    COMMON_SAMPLE_RATES
+        .into_iter()
+        .chain([configured])
+        .filter(|&rate| rate > 0 && (measured - rate as f64).abs() <= rate as f64 * 0.03)
+        .min_by(|a, b| {
+            (measured - *a as f64)
+                .abs()
+                .total_cmp(&(measured - *b as f64).abs())
+        })
+}
+
+#[derive(Default)]
+struct RateProbe {
+    start: Option<cpal::StreamInstant>,
+    frames: usize,
+}
+
+impl RateProbe {
+    fn observe(
+        &mut self,
+        timestamp: cpal::StreamInstant,
+        frames: usize,
+        configured: u32,
+    ) -> Option<u32> {
+        let start = *self.start.get_or_insert(timestamp);
+        // The interval ends at the start of this callback. Only frames received
+        // before this callback belong to the measurement.
+        let rate = timestamp
+            .duration_since(&start)
+            .filter(|&elapsed| elapsed >= RATE_WINDOW)
+            .and_then(|elapsed| identify_rate(self.frames, elapsed, configured));
+        if rate.is_some() {
+            self.start = Some(timestamp);
+            self.frames = 0;
+        }
+        self.frames += frames;
+        rate
+    }
+}
+
+type StartedInput = (cpal::Stream, rtrb::Consumer<[f32; 2]>, u32);
+
 fn start_input(
     mic: &Mic,
     input: &cpal::Device,
     config: &cpal::StreamConfig,
-) -> Result<(cpal::Stream, rtrb::Consumer<[f32; 2]>)> {
+) -> Result<StartedInput> {
     let stride = config.channels as usize;
-    let rate = config.sample_rate.0;
-    let (mut tx, rx) = rtrb::RingBuffer::new(rate as usize * 2);
+    let nominal_rate = config.sample_rate.0;
+    // Retain the audio received while the callback clock is being measured.
+    // The buffer must hold a higher hardware rate even when the driver reports 16 kHz.
+    let capacity = nominal_rate.max(192000) as usize * 5;
+    let (mut tx, rx) = rtrb::RingBuffer::new(capacity);
     let p = mic.clone();
     let fail = mic.clone();
+    let verified_rate = Arc::new(AtomicU32::new(0));
+    let callback_rate = verified_rate.clone();
+    let mut probe = RateProbe::default();
+    let mut last_verified = 0;
+    let mut mismatched_windows = 0;
     let stream = input
         .build_input_stream(
             config,
-            move |data: &[f32], _| {
+            move |data: &[f32], info| {
+                if let Some(rate) =
+                    probe.observe(info.timestamp().callback, data.len() / stride, nominal_rate)
+                {
+                    if last_verified == 0 {
+                        last_verified = rate;
+                        callback_rate.store(rate, SeqCst);
+                    } else if rate == last_verified {
+                        mismatched_windows = 0;
+                    } else {
+                        mismatched_windows += 1;
+                        if mismatched_windows >= 2 {
+                            p.failed.store(true, SeqCst);
+                        }
+                    }
+                }
                 accept(&p, &mut tx, stride, data);
             },
             move |_| fail.failed.store(true, SeqCst),
@@ -340,7 +415,21 @@ fn start_input(
         )
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, rx))
+    let started = std::time::Instant::now();
+    while started.elapsed() < RATE_TIMEOUT {
+        if mic.failed.load(SeqCst) {
+            return Err("Audio input was interrupted while checking its sample rate.".into());
+        }
+        if mic.stop.load(SeqCst) {
+            return Err("Recording stopped before the input rate was verified.".into());
+        }
+        let rate = verified_rate.load(SeqCst);
+        if rate > 0 {
+            return Ok((stream, rx, rate));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err("Could not verify the microphone's actual sample rate. Try another input.".into())
 }
 
 fn accept(p: &Recorder, tx: &mut rtrb::Producer<[f32; 2]>, stride: usize, data: &[f32]) {
@@ -413,7 +502,9 @@ fn drain<T>(
     }
     result.0 = path.to_string_lossy().into_owned();
     if mic.failed.load(SeqCst) {
-        return Err("Input interrupted. The captured audio was saved.".into());
+        return Err(
+            "Input interrupted or its sample rate changed. The captured audio was saved.".into(),
+        );
     }
     if count >= 32_000_000 {
         return Err("Take saved at the recording length limit.".into());
@@ -677,4 +768,44 @@ fn recording_wav_contains_the_actual_sample_rate() {
         assert_eq!(clip.frames.len(), rate as usize);
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn measured_input_rate_overrides_a_wrong_nominal_rate() {
+    assert_eq!(
+        identify_rate(48000, Duration::from_secs(1), 16000),
+        Some(48000)
+    );
+    assert_eq!(
+        identify_rate(48000 * 3, Duration::from_secs(3), 16000),
+        Some(48000)
+    );
+    assert_eq!(
+        identify_rate(16000, Duration::from_secs(1), 48000),
+        Some(16000)
+    );
+    assert_eq!(
+        identify_rate(44100, Duration::from_secs(1), 48000),
+        Some(44100)
+    );
+    assert_eq!(
+        identify_rate(22000, Duration::from_millis(500), 48000),
+        Some(44100)
+    );
+    assert_eq!(identify_rate(40000, Duration::from_secs(1), 16000), None);
+}
+
+#[test]
+fn fallback_with_48_khz_frames_produces_a_one_second_wav() {
+    let measured = identify_rate(48000, Duration::from_secs(1), 16000).unwrap();
+    let mic = Mic::default();
+    let (mut tx, rx) = rtrb::RingBuffer::new(48000);
+    let path = std::env::temp_dir().join(format!("sedit-rate-mismatch-{}.wav", std::process::id()));
+    accept(&mic, &mut tx, 1, &vec![0.1; 48000]);
+    mic.stop.store(true, SeqCst);
+    drain(&mic, path.clone(), measured, 1, rx, tx).unwrap();
+    let clip = crate::audio::decode(&path).unwrap();
+    assert_eq!(clip.rate, 48000);
+    assert_eq!(clip.frames.len() as f64 / clip.rate as f64, 1.);
+    std::fs::remove_file(path).unwrap();
 }
