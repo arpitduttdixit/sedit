@@ -230,13 +230,7 @@ pub fn meter(
         mic.rate.load(SeqCst),
     )
 }
-#[tauri::command]
-pub async fn record(
-    app: tauri::AppHandle,
-    mic: State<'_, Mic>,
-    device: String,
-    requested_rate: Option<u32>,
-) -> Result<()> {
+fn begin(mic: &Mic) -> Result<()> {
     if mic.active.swap(true, SeqCst) {
         return Err("Already recording.".into());
     }
@@ -248,6 +242,16 @@ pub async fn record(
     mic.frames.store(0, SeqCst);
     mic.rate.store(0, SeqCst);
     *mic.result.lock().unwrap() = Default::default();
+    Ok(())
+}
+#[tauri::command]
+pub async fn record(
+    app: tauri::AppHandle,
+    mic: State<'_, Mic>,
+    device: String,
+    requested_rate: Option<u32>,
+) -> Result<()> {
+    begin(&mic)?;
     let state = mic.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         capture(&state, device, folder(&app)?, requested_rate)
@@ -262,6 +266,17 @@ pub async fn record(
     result
 }
 fn capture(mic: &Mic, device: String, dir: PathBuf, requested_rate: Option<u32>) -> Result<()> {
+    let ((stream, rx, rate), channels) = open_input(mic, device, requested_rate)?;
+    mic.rate.store(rate, SeqCst);
+    let path = take_path(&dir, chrono::Local::now())?;
+    drain(mic, path, rate, channels, rx, stream)
+}
+
+fn open_input(
+    mic: &Mic,
+    device: String,
+    requested_rate: Option<u32>,
+) -> Result<(StartedInput, usize)> {
     #[cfg(target_os = "macos")]
     {
         extern "C" {
@@ -298,9 +313,94 @@ fn capture(mic: &Mic, device: String, dir: PathBuf, requested_rate: Option<u32>)
         attempt.sample_rate = cpal::SampleRate(rate);
         start_input(mic, &input, &attempt)
     })?;
-    mic.rate.store(rate, SeqCst);
-    let path = take_path(&dir, chrono::Local::now())?;
-    drain(mic, path, rate, channels, rx, stream)
+    Ok(((stream, rx, rate), channels))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicReport {
+    rate: u32,
+    room_db: Option<f32>,
+    peak_db: Option<f32>,
+    contrast_db: Option<f32>,
+}
+
+#[derive(Default)]
+struct MicLevels {
+    room: f64,
+    performance: f64,
+    peak: f32,
+}
+
+impl MicLevels {
+    fn add(&mut self, frame: [f32; 2], quiet: bool) {
+        let peak = frame[0].abs().max(frame[1].abs());
+        self.peak = self.peak.max(peak);
+        let energy = (frame[0] as f64).powi(2) + (frame[1] as f64).powi(2);
+        if quiet {
+            self.room += energy;
+        } else {
+            self.performance += energy;
+        }
+    }
+    fn report(self, rate: u32) -> MicReport {
+        let rms_db = |energy: f64, seconds: f64| {
+            (energy > 0.).then(|| (10. * (energy / (2. * seconds * rate as f64)).log10()) as f32)
+        };
+        let room_db = rms_db(self.room, 2.);
+        let contrast_db = rms_db(self.performance, 3.)
+            .zip(room_db)
+            .map(|(a, b)| a - b);
+        MicReport {
+            rate,
+            room_db,
+            peak_db: (self.peak > 0.).then(|| 20. * self.peak.log10()),
+            contrast_db,
+        }
+    }
+}
+
+// Only keep aggregate levels. Skip the startup buffer while the device settles.
+#[tauri::command]
+pub async fn mic_check(
+    mic: State<'_, Mic>,
+    device: String,
+    requested_rate: Option<u32>,
+) -> Result<MicReport> {
+    begin(&mic)?;
+    let state = mic.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let ((_stream, mut rx, rate), _) = open_input(&state, device, requested_rate)?;
+        for _ in 0..rx.slots() {
+            let _ = rx.pop();
+        }
+        state.peak.store(0, SeqCst);
+        state.rate.store(rate, SeqCst);
+        let mut levels = MicLevels::default();
+        let mut count = 0;
+        let started = std::time::Instant::now();
+        while count < 5 * rate {
+            if state.stop.load(SeqCst) {
+                return Err("Mic check cancelled.".into());
+            }
+            if state.failed.load(SeqCst) || started.elapsed() > Duration::from_secs(8) {
+                return Err("Microphone interrupted. Check your input and try again.".into());
+            }
+            while count < 5 * rate {
+                let Ok(frame) = rx.pop() else { break };
+                levels.add(frame, count < 2 * rate);
+                count += 1;
+            }
+            state.frames.store(count, SeqCst);
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(levels.report(rate))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|x| x);
+    mic.active.store(false, SeqCst);
+    result
 }
 
 fn open_preferred_rate<T>(
@@ -808,4 +908,18 @@ fn fallback_with_48_khz_frames_produces_a_one_second_wav() {
     assert_eq!(clip.rate, 48000);
     assert_eq!(clip.frames.len() as f64 / clip.rate as f64, 1.);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn mic_check_compares_rms_and_handles_silence() {
+    let silence = MicLevels::default().report(16000);
+    assert!(silence.peak_db.is_none() && silence.contrast_db.is_none());
+    let mut levels = MicLevels::default();
+    for t in 0..80000 {
+        levels.add([if t < 32000 { 0.001 } else { 0.1 }; 2], t < 32000);
+    }
+    let r = levels.report(16000);
+    assert!((r.contrast_db.unwrap() - 40.).abs() < 0.01);
+    assert!((r.peak_db.unwrap() + 20.).abs() < 0.01);
+    assert!((r.room_db.unwrap() + 60.).abs() < 0.01);
 }

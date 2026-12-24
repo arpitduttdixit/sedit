@@ -2,11 +2,19 @@
 
 Offline macOS recording and editing for voice and guitar.
 
-1. Select an input and choose **Start recording**. Grant microphone access when prompted. Watch the meter while playing. If the clipping warning appears, reduce the microphone gain.
+1. Select an input. Optionally run **Mic check** before you choose **Start recording**. Stay quiet for two seconds after startup, then sing or play for three. The check displays the verified input rate, room level, peak and contrast. It saves no audio. Grant microphone access when prompted. Watch the meter while playing. If the clipping warning appears, reduce the microphone gain.
 2. Pause and resume as needed. **Stop & save** opens the take in the editor. Original 24-bit WAV files go into `~/Music/SEDIT/YYYY-MM-DD/` using the local date when recording starts. Older takes in the parent folder remain available. Home shows the last 20 takes.
 3. To work on an existing take instead, open or drop a mono or stereo PCM WAV, MP3 or FLAC file.
-4. Click the waveform and choose **Set start here** or **Set end here** to keep the desired section. Toggle **Clean up** during playback to compare. It rolls off low rumble and reduces background sound during quiet gaps. It cannot restore clipped peaks or isolate vocals.
-5. **Export WAV** creates a separate file. Choose an unused name. Volume, mute and loop affect monitoring only. Resume session restores edits during this run. Export before quitting to keep edits. Reset edits reloads the original.
+4. Click the waveform and choose **Set start here** or **Set end here** to keep the desired section. Choose **Studio Enhance** for adaptive processing, or **Clean up** for a simple rumble filter and quieter gaps. Switching effects replaces the previous effect and keeps the trim.
+5. **Export WAV** creates a separate file from the selected version. Choose an unused name. Volume, mute and loop affect monitoring only. Resume session restores edits during this run. Export before quitting to keep edits. Reset edits reloads the original.
+
+## Studio Enhance
+
+1. Open a take and choose **Studio Enhance**. Select **Vocals**, **Guitar** or **Vocals + guitar**. Start at 65% strength and click **Enhance**. Adjust the settings and press **Update** to reprocess the original trim.
+2. Press **A** for Original or **B** for Enhanced during playback. Both share the same playhead and trim. **Match loudness** affects listening only. Turn it off to preview the relative export levels.
+3. Select **B** before exporting the enhanced WAV. **Normalize** aims for −18 LUFS with up to 12 dB of boost and a −1 dBTP ceiling. Loud peaks or low input levels may keep the result below target. With Normalize off, the engine aims to retain the input loudness within the same peak and gain limits. Very short or silent clips may have no measurable loudness.
+
+The engine learns noise from steady quiet passages in each take. Leave a little room sound before singing or playing. Noise reduction is skipped if there is no usable quiet passage. Mic check is separate and retains no room recording. Processing uses local signal analysis and cannot recover missing bandwidth, isolate singers or undo severe distortion.
 
 ## Development
 

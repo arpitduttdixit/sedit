@@ -32,7 +32,11 @@ import {
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { RecordingLibrary, type RecordingFolder } from "./RecordingLibrary";
+import { StudioPanel, MicCheck, type Settings, type Report } from "./Studio";
+type Effect = boolean | (Settings & { enhanced: boolean; matched: boolean });
 type Info = {
+  studio: Report | null;
+  enhanced_peaks: number[] | null;
   name: string;
   duration: number;
   rate: number;
@@ -50,10 +54,12 @@ function clock(t: number, ms = false) {
 }
 function Wave({
   clip,
+  enhanced,
   offset,
   zoom,
 }: {
   clip: Info;
+  enhanced: boolean;
   offset: number;
   zoom: number;
 }) {
@@ -64,7 +70,7 @@ function Wave({
       const w = (el.width = Math.round(el.clientWidth * devicePixelRatio)),
         h = (el.height = Math.round(el.clientHeight * devicePixelRatio));
       const ctx = el.getContext("2d")!,
-        p = clip.peaks;
+        p = (enhanced && clip.enhanced_peaks) || clip.peaks;
       const grad = ctx.createLinearGradient(0, 0, 0, h);
       ["#e3ccff", "#baa1ff", "#9273f9", "#baa1ff", "#e3ccff"].forEach((c, i) =>
         grad.addColorStop(i / 4, c),
@@ -84,7 +90,7 @@ function Wave({
     obs.observe(el);
     draw();
     return () => obs.disconnect();
-  }, [clip, offset, zoom]);
+  }, [clip, enhanced, offset, zoom]);
   return <canvas ref={ref} />;
 }
 function takeName(path: string) {
@@ -166,11 +172,16 @@ function App() {
     [elapsed, elapsedSet] = useState(0),
     [peaks, historySet] = useState<number[]>([]),
     [clipped, clipWarn] = useState(false),
-    [clean, enhance] = useState(false),
+    [effect, setEffect] = useState<Effect>(false),
+    [studioOpen, showStudio] = useState(false),
+    [processing, setProcessing] = useState(false),
     [from, left] = useState(0),
     [to, right] = useState<number | null>(null),
     [notice, notify] = useState("");
+  const settings = typeof effect === "object" ? effect : undefined;
+  const clean = effect === true;
   const capturing = useRef(false);
+  const checking = useRef(false);
   type Reading = [boolean, number, number, string, string, number];
   const libraryRequest = useRef(0);
   async function refreshLibrary() {
@@ -195,7 +206,7 @@ function App() {
       .then(inputs)
       .catch(() => inputs([]));
   }
-  const edits = useRef(new Map<string, [boolean, number, number | null]>());
+  const edits = useRef(new Map<string, [Effect, number, number | null]>());
   const [lastPath, setLastPath] = useState(() => {
     try {
       return localStorage.getItem("sedit.lastRecording") ?? "";
@@ -359,7 +370,8 @@ function App() {
       notify("");
       tick(0);
       run(false);
-      enhance(false);
+      setEffect(false);
+      showStudio(false);
       left(0);
       right(null);
       scale(1);
@@ -390,7 +402,9 @@ function App() {
     warn("");
     try {
       const dest = await saveDialog({
-        defaultPath: clip.name.replace(/\.[^.]*$/, "") + " - edit.wav",
+        defaultPath:
+          clip.name.replace(/\.[^.]*$/, "") +
+          (settings?.enhanced ? " - enhanced.wav" : " - edit.wav"),
         filters: [{ name: "WAV", extensions: ["wav"] }],
       });
       if (dest) {
@@ -406,7 +420,7 @@ function App() {
   }
   async function load(
     path: string,
-    fx = false,
+    fx: Effect = false,
     a = 0,
     b: number | null = null,
     keep = false,
@@ -427,24 +441,33 @@ function App() {
   }
   async function loadIntoEditor(
     path: string,
-    fx: boolean,
+    fx: Effect,
     a: number,
     b: number | null,
     keep: boolean,
   ) {
     await control({ play: false });
+    const studio = typeof fx === "object" ? fx : undefined;
+    setProcessing(!!studio);
     const data = await invoke<Info>("load", {
       path,
-      clean: fx,
+      clean: fx === true,
+      settings: studio ?? null,
       start: a,
       end: b,
-    });
+    }).finally(() => setProcessing(false));
+    if (studio && (!studio.enhanced || !studio.matched))
+      await invoke("audition", {
+        enhanced: studio.enhanced,
+        matched: studio.matched,
+      });
     edits.current.set(path, [fx, a, b]);
     rememberPath(path);
     set(data);
     setEditorScreen(true);
     source(path);
-    enhance(fx);
+    setEffect(fx);
+    showStudio(!!studio);
     left(a);
     right(b);
     scale(1);
@@ -460,6 +483,17 @@ function App() {
       vol(75);
       lastVol.current = 75;
       tick(0);
+    }
+  }
+  async function compare(enhanced: boolean, matched: boolean) {
+    if (!settings || lock.current) return;
+    try {
+      await invoke("audition", { enhanced, matched });
+      const next = { ...settings, enhanced, matched };
+      setEffect(next);
+      edits.current.set(path, [next, from, to]);
+    } catch (e) {
+      warn(String(e));
     }
   }
   async function pick() {
@@ -494,7 +528,8 @@ function App() {
   useEffect(() => {
     if (recordingScreen) return;
     const sub = getCurrentWebview().onDragDropEvent(({ payload: p }) => {
-      if (capturing.current || discardDialog.current?.open) return;
+      if (capturing.current || checking.current || discardDialog.current?.open)
+        return;
       hover(p.type === "enter" || p.type === "over");
       if (p.type === "drop") void reopen(p.paths[0]);
     });
@@ -510,6 +545,7 @@ function App() {
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (
+        checking.current ||
         help.current?.open ||
         discardDialog.current?.open ||
         busy ||
@@ -527,7 +563,11 @@ function App() {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey || !clip) return;
-      if (e.target instanceof HTMLInputElement && e.key.startsWith("Arrow"))
+      if (
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLInputElement &&
+          (e.key.startsWith("Arrow") || e.key === " "))
+      )
         return;
       switch (e.key.toLowerCase()) {
         case " ":
@@ -538,6 +578,12 @@ function App() {
           break;
         case "arrowright":
           jump(time + 5);
+          break;
+        case "a":
+        case "b":
+          if (!settings) return;
+          if (!e.repeat)
+            void compare(e.key.toLowerCase() === "b", settings.matched);
           break;
         case "m":
           sound(volume ? 0 : lastVol.current);
@@ -823,10 +869,21 @@ function App() {
                     onChange={setPreferredRate}
                   />
                 </div>
-                <button className="record" disabled={busy} onClick={start}>
-                  <span className="dot" />
-                  Start recording
-                </button>
+                <div className="mic-actions">
+                  <MicCheck
+                    device={device}
+                    rate={preferredRate}
+                    busy={busy}
+                    onOpen={(open) => {
+                      checking.current = open;
+                      lock.current = open;
+                    }}
+                  />
+                  <button className="record" disabled={busy} onClick={start}>
+                    <span className="dot" />
+                    Start recording
+                  </button>
+                </div>
               </div>
               <button className="card file" disabled={busy} onClick={pick}>
                 <FolderOpen />
@@ -908,6 +965,9 @@ function App() {
                     <div className="row">
                       <h1 title={clip?.name}>{takeName(path)}</h1>
                       {clean && <b>CLEAN</b>}
+                      {settings && (
+                        <b>{settings.enhanced ? "ENHANCED" : "ORIGINAL"}</b>
+                      )}
                     </div>
                     <small>
                       {clip
@@ -926,36 +986,68 @@ function App() {
                 </section>
                 <div className="editbar">
                   <button
+                    className="studio-toggle"
+                    disabled={busy}
+                    aria-expanded={studioOpen}
+                    onClick={() => showStudio(!studioOpen)}
+                  >
+                    <WandSparkles />
+                    Studio Enhance
+                  </button>
+                  <button
                     disabled={busy}
                     aria-pressed={clean}
                     title="Reduce low rumble and soften noise during quiet gaps"
                     onClick={() => load(path, !clean, from, to, true)}
                   >
-                    <WandSparkles />
                     Clean up {clean ? "• On" : ""}
                   </button>
                   <div className="fill" />
                   <Scissors />{" "}
                   <button
                     disabled={busy || time < 0.001 || duration - time < 0.01}
-                    onClick={() => load(path, clean, from + time, to)}
+                    onClick={() => load(path, effect, from + time, to)}
                   >
                     Set start here
                   </button>
                   <button
                     disabled={busy || time < 0.01 || duration - time < 0.001}
-                    onClick={() => load(path, clean, from, from + time)}
+                    onClick={() => load(path, effect, from, from + time)}
                   >
                     Set end here
                   </button>
                   <i />
                   <button
-                    disabled={busy || (!from && to === null && !clean)}
+                    disabled={busy || (!from && to === null && !effect)}
                     onClick={() => load(path)}
                   >
                     Reset edits
                   </button>
                 </div>
+                {studioOpen && (
+                  <StudioPanel
+                    key={path}
+                    settings={settings}
+                    report={clip.studio}
+                    busy={busy}
+                    enhanced={!!settings?.enhanced}
+                    matched={settings?.matched ?? true}
+                    compare={compare}
+                    apply={(draft) =>
+                      load(
+                        path,
+                        {
+                          ...draft,
+                          enhanced: true,
+                          matched: settings?.matched ?? true,
+                        },
+                        from,
+                        to,
+                        true,
+                      )
+                    }
+                  />
+                )}
                 <article>
                   <div className="toolbar">
                     <AudioLines color="#b99eff" /> Waveform{" "}
@@ -1031,7 +1123,14 @@ function App() {
                       </div>
                     ))}
                     <div className="wave">
-                      {clip && <Wave clip={clip} zoom={zoom} offset={offset} />}
+                      {clip && (
+                        <Wave
+                          clip={clip}
+                          enhanced={!!settings?.enhanced}
+                          zoom={zoom}
+                          offset={offset}
+                        />
+                      )}
                     </div>
                     <div
                       className="played"
@@ -1114,7 +1213,9 @@ function App() {
       <footer>
         <em />
         {busy
-          ? "Working…"
+          ? processing
+            ? "Analyzing and enhancing audio…"
+            : "Working…"
           : recording
             ? "Microphone session"
             : playing
@@ -1122,7 +1223,11 @@ function App() {
               : notice || "Ready"}
         <div className="fill" />
         {clip && !recordingScreen
-          ? "Seek on the waveform to trim · Export saves a copy"
+          ? settings
+            ? "A / B to compare · Export " +
+              (settings.enhanced ? "enhanced" : "original") +
+              " as a copy"
+            : "Seek on the waveform to trim · Export saves a copy"
           : "Local audio · 24-bit WAV recording"}
       </footer>
       {drag && (
@@ -1182,6 +1287,7 @@ function App() {
           ["Open audio", "⌘ O"],
           ["Play / pause", "Space"],
           ["Seek 5 seconds", "←  →"],
+          ["Original / Enhanced", "A / B"],
           ["Loop track", "L"],
           ["Mute / unmute", "M"],
           ["Stop and rewind", "Esc"],
