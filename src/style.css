@@ -1169,3 +1169,96 @@ footer {
     padding: 7px;
   }
 }
+
+.library-entry {
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+}
+.library-entry:hover,
+.library-entry:focus-within {
+  background: #25232e;
+}
+.library-entry .library-file {
+  flex: 1;
+  padding-right: 2px;
+}
+.library-rename {
+  padding: 7px;
+  font-size: 11px;
+  color: #908b9f;
+}
+.library-entry:hover .library-rename,
+.library-entry:focus-within .library-rename {
+  color: #d8c9ff;
+}
+.library-entry:has([aria-current="true"]) {
+  background: #372b50;
+}
+.library-entry:has([aria-current="true"]) .library-rename {
+  color: #c8b3ff;
+}
+.rename-dialog {
+  width: min(420px, calc(100% - 32px));
+  padding: 26px;
+  color: #f4f3fa;
+  border-color: #45404f;
+  box-shadow: 0 24px 80px #0009;
+}
+.rename-dialog h2,
+.rename-field,
+.rename-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.rename-dialog h2 {
+  font-size: 21px;
+  letter-spacing: -0.5px;
+}
+.rename-dialog h2 svg {
+  font-size: 14px;
+  color: var(--accent);
+}
+.rename-dialog p {
+  overflow-wrap: anywhere;
+  margin: 10px 0 16px;
+  font-size: 13px;
+}
+.rename-dialog [role="alert"] {
+  color: #ff99ad;
+}
+.rename-field {
+  background: #111117;
+  border: 1px solid #484454;
+  border-radius: 9px;
+  padding: 0 12px;
+  font-size: 14px;
+  color: var(--soft);
+  font-weight: 550;
+}
+.rename-field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px #b9a1ff26;
+}
+.rename-field input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #f4f3fa;
+  font: inherit;
+  cursor: text;
+}
+.rename-actions {
+  justify-content: flex-end;
+  margin-top: 20px;
+}
+.takes button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

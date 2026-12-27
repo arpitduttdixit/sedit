@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AudioLines,
   ChevronDown,
@@ -6,6 +6,7 @@ import {
   Folder,
   FolderOpen,
   PanelLeftClose,
+  Pencil,
   RefreshCw,
 } from "lucide-react";
 
@@ -21,6 +22,106 @@ function fileLabel(path: string, dated: boolean) {
     : "Take · " + time.toLocaleString();
 }
 
+type Rename = (path: string, name: string) => Promise<void>;
+
+function RenameDialog({
+  file,
+  onRename,
+  close,
+}: {
+  file: string;
+  onRename: Rename;
+  close: () => void;
+}) {
+  const filename = file.split("/").pop()!;
+  const dot = filename.lastIndexOf(".");
+  const stem = filename.slice(0, dot);
+  const [name, setName] = useState(stem);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+
+  function dismiss() {
+    dialog.current?.close();
+    close();
+  }
+
+  useEffect(() => {
+    dialog.current!.showModal();
+    input.current!.select();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialog}
+      className="rename-dialog"
+      aria-labelledby="rename-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!saving) dismiss();
+      }}
+    >
+      <form
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (saving || !name.trim() || name.trim() === stem) return;
+          setSaving(true);
+          try {
+            await onRename(file, name.trim());
+            dismiss();
+          } catch (e) {
+            setSaving(false);
+            setError(String(e));
+            input.current?.focus();
+          }
+        }}
+      >
+        <h2 id="rename-title">
+          <Pencil />
+          Rename recording
+        </h2>
+        <p>{fileLabel(file, false)}</p>
+        <label className="rename-field">
+          <input
+            aria-label="Recording name"
+            ref={input}
+            type="text"
+            value={name}
+            readOnly={saving}
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={!!error}
+            aria-describedby={error ? "rename-error" : undefined}
+            onChange={(e) => {
+              setName(e.target.value);
+              setError("");
+            }}
+          />
+          <span>{filename.slice(dot)}</span>
+        </label>
+        {error && (
+          <p role="alert" id="rename-error">
+            {error}
+          </p>
+        )}
+        <div className="rename-actions">
+          <button type="button" disabled={saving} onClick={dismiss}>
+            Cancel
+          </button>
+          <button
+            className="open"
+            type="submit"
+            disabled={saving || !name.trim() || name.trim() === stem}
+          >
+            Rename
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
 export function RecordingLibrary({
   groups,
   selected,
@@ -28,6 +129,7 @@ export function RecordingLibrary({
   loading,
   error,
   onSelect,
+  onRename,
   onRefresh,
   onClose,
 }: {
@@ -37,9 +139,11 @@ export function RecordingLibrary({
   loading: boolean;
   error: string;
   onSelect: (path: string) => void;
+  onRename: Rename;
   onRefresh: () => void;
   onClose: () => void;
 }) {
+  const [renaming, setRenaming] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const selectedFolder = groups.find((group) => group.files.includes(selected));
   const activeKey = selectedFolder
@@ -111,17 +215,33 @@ export function RecordingLibrary({
                     <p className="library-message">No audio files</p>
                   )}
                   {group.files.map((file) => (
-                    <button
-                      key={file}
-                      className="library-file"
-                      title={file}
-                      aria-current={file === selected ? "true" : undefined}
-                      disabled={busy}
-                      onClick={() => onSelect(file)}
-                    >
-                      <AudioLines />
-                      <span>{fileLabel(file, !!group.date)}</span>
-                    </button>
+                    <div key={file} className="library-entry">
+                      <button
+                        className="library-file"
+                        onKeyDown={(event) => {
+                          if (event.key === "F2") {
+                            event.preventDefault();
+                            setRenaming(file);
+                          }
+                        }}
+                        title={file}
+                        aria-current={file === selected ? "true" : undefined}
+                        disabled={busy}
+                        onClick={() => onSelect(file)}
+                      >
+                        <AudioLines />
+                        <span>{fileLabel(file, !!group.date)}</span>
+                      </button>
+                      <button
+                        className="library-rename"
+                        title="Rename recording (F2)"
+                        aria-label={"Rename " + fileLabel(file, false)}
+                        disabled={busy}
+                        onClick={() => setRenaming(file)}
+                      >
+                        <Pencil />
+                      </button>
+                    </div>
                   ))}
                 </div>
               )}
@@ -129,6 +249,13 @@ export function RecordingLibrary({
           );
         })}
       </div>
+      {renaming && (
+        <RenameDialog
+          file={renaming}
+          onRename={onRename}
+          close={() => setRenaming("")}
+        />
+      )}
     </nav>
   );
 }

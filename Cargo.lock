@@ -2861,6 +2861,7 @@ dependencies = [
  "cpal",
  "ebur128",
  "hound",
+ "libc",
  "realfft",
  "rtrb",
  "serde",

@@ -14,6 +14,12 @@ Edits reload the original file with absolute trim positions, then optionally app
 Test the recording pipeline with cargo test, including synthetic pause and resume, final buffer draining and WAV decoding. Also check microphone consent, live levels, pause and stop on hardware before shipping.
 
 
+## Recording names
+
+The sidebar renames WAV, MP3 and FLAC files in the library root or its dated folders. The Rust command checks the source location and file type, accepts only a filename stem and uses macOS exclusive rename to prevent overwrites. Renaming updates the player path without replacing its audio buffers. The UI moves the edit history and resume pointer to the new path.
+
+A new take uses its original filename timestamp until its first rename. Before changing the filename, SEDIT saves that timestamp as a big-endian 64-bit integer in the macOS extended attribute `com.sedit.desktop.capture-ms`. The library uses it for sorting, Recent takes and discard navigation. Audio samples are untouched. Copying a renamed take through a tool that strips extended attributes leaves playable audio but removes its managed take status.
+
 ## Studio Enhance
 
 The optional mic check shares the recording device negotiation and verified clock. It drops startup audio, accumulates two seconds of room energy and three seconds of performance energy, and reports their RMS difference, plus the overall sample peak. The check never creates a take.

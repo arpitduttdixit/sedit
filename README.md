@@ -8,6 +8,12 @@ Offline macOS recording and editing for voice and guitar.
 4. Click the waveform and choose **Set start here** or **Set end here** to keep the desired section. Choose **Studio Enhance** for adaptive processing, or **Clean up** for a simple rumble filter and quieter gaps. Switching effects replaces the previous effect and keeps the trim.
 5. **Export WAV** creates a separate file from the selected version. Choose an unused name. Volume, mute and loop affect monitoring only. Resume session restores edits during this run. Export before quitting to keep edits. Reset edits reloads the original.
 
+## Rename a recording
+
+Open **Browse recordings** from Home or use the **Recordings** sidebar in the editor. Click the pencil beside a file, or focus the recording with Tab and press **F2**. Type a name and press **Enter** or click **Rename**. Press **Esc** to cancel.
+
+SEDIT renames the file in its existing folder and keeps its extension. It won't overwrite another file. Playback and edits stay in place, and renamed takes keep their original recording order.
+
 ## Studio Enhance
 
 1. Open a take and choose **Studio Enhance**. Select **Vocals**, **Guitar** or **Vocals + guitar**. Start at 65% strength and click **Enhance**. Adjust the settings and press **Update** to reprocess the original trim.

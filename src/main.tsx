@@ -184,6 +184,7 @@ function App() {
   const checking = useRef(false);
   type Reading = [boolean, number, number, string, string, number];
   const libraryRequest = useRef(0);
+  const recentRequest = useRef(0);
   async function refreshLibrary() {
     const request = ++libraryRequest.current;
     setLibraryLoading(true);
@@ -199,13 +200,17 @@ function App() {
   }
   function refresh() {
     void refreshLibrary();
+    const request = ++recentRequest.current;
     void invoke<string[]>("recent")
-      .then(list)
+      .then((files) => {
+        if (request === recentRequest.current) list(files);
+      })
       .catch((e) => warn(String(e)));
     void invoke<string[]>("inputs")
       .then(inputs)
       .catch(() => inputs([]));
   }
+  const [loadedPath, setLoadedPath] = useState("");
   const edits = useRef(new Map<string, [Effect, number, number | null]>());
   const [lastPath, setLastPath] = useState(() => {
     try {
@@ -221,6 +226,38 @@ function App() {
       else localStorage.removeItem("sedit.lastRecording");
     } catch {
       // Resume still works within the current session when storage is unavailable.
+    }
+  }
+  async function renameRecording(file: string, name: string) {
+    if (lock.current || capturing.current)
+      throw new Error("Please wait for the current action to finish.");
+    lock.current = true;
+    try {
+      const next = await invoke<string>("rename_recording", {
+        path: file,
+        name,
+      });
+      if (next === file) return;
+      const edit = edits.current.get(file);
+      edits.current.delete(file);
+      if (edit) edits.current.set(next, edit);
+      if (lastPath === file) rememberPath(next);
+      if (path === file) {
+        source(next);
+        set(
+          (current) => current && { ...current, name: next.split("/").pop()! },
+        );
+      }
+      const replace = (p: string) => (p === file ? next : p);
+      recentRequest.current++;
+      list((files) => files.map(replace));
+      setLibrary((groups) =>
+        groups.map((group) => ({ ...group, files: group.files.map(replace) })),
+      );
+      void refreshLibrary();
+      notify("Recording renamed");
+    } finally {
+      lock.current = false;
     }
   }
   async function resumeSession() {
@@ -464,6 +501,7 @@ function App() {
     edits.current.set(path, [fx, a, b]);
     rememberPath(path);
     set(data);
+    setLoadedPath(path);
     setEditorScreen(true);
     source(path);
     setEffect(fx);
@@ -528,7 +566,11 @@ function App() {
   useEffect(() => {
     if (recordingScreen) return;
     const sub = getCurrentWebview().onDragDropEvent(({ payload: p }) => {
-      if (capturing.current || checking.current || discardDialog.current?.open)
+      if (
+        capturing.current ||
+        checking.current ||
+        document.querySelector("dialog[open]")
+      )
         return;
       hover(p.type === "enter" || p.type === "over");
       if (p.type === "drop") void reopen(p.paths[0]);
@@ -678,6 +720,7 @@ function App() {
             onSelect={(file) => {
               if (file !== path) void reopen(file);
             }}
+            onRename={renameRecording}
             onRefresh={() => void refreshLibrary()}
             onClose={() => setLibraryOpen(false)}
           />
@@ -911,7 +954,7 @@ function App() {
                 recent.map((p) => (
                   <button key={p} disabled={busy} onClick={() => reopen(p)}>
                     <AudioLines />
-                    {takeName(p)}
+                    <span title={takeName(p)}>{takeName(p)}</span>
                     <div className="fill" />
                     <code>WAV</code>
                     <ChevronRight />
@@ -1026,7 +1069,7 @@ function App() {
                 </div>
                 {studioOpen && (
                   <StudioPanel
-                    key={path}
+                    key={loadedPath}
                     settings={settings}
                     report={clip.studio}
                     busy={busy}

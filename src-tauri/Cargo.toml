@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 cpal = "0.15"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "flac"] }
 
+libc = "0.2"
 hound = "3.5"
 rtrb = "0.3"
 chrono = "0.4"

@@ -23,7 +23,7 @@ struct Player {
     match_levels: AtomicBool,
     mix: AtomicU32,
     level: AtomicU32,
-    source: Option<std::path::PathBuf>,
+    source: Mutex<Option<std::path::PathBuf>>,
     closed: AtomicBool,
     pos: AtomicU64,
     playing: AtomicBool,
@@ -81,11 +81,33 @@ fn unload(session: State<Session>) {
     *current = Arc::default();
 }
 #[tauri::command]
+fn rename_recording(
+    app: tauri::AppHandle,
+    session: State<Session>,
+    path: String,
+    name: String,
+) -> Result<String, String> {
+    let current = session.lock().unwrap();
+    let old = Path::new(&path);
+    let new = recorder::rename_recording(&recorder::folder(&app)?, old, &name)?;
+    // The decoder and playback worker can keep their buffers and playhead.
+    let mut source = current.source.lock().unwrap();
+    if source.as_deref() == Some(old) {
+        *source = Some(new.clone());
+    }
+    Ok(new.to_string_lossy().into_owned())
+}
+#[tauri::command]
 fn discard_take(app: tauri::AppHandle, session: State<Session>) -> Result<Vec<String>, String> {
     let mut current = session.lock().unwrap();
-    let path = current.source.as_ref().ok_or("Open a recording first.")?;
+    let path = current
+        .source
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("Open a recording first.")?;
     current.playing.store(false, SeqCst);
-    let neighbors = recorder::discard_saved(&recorder::folder(&app)?, path)?;
+    let neighbors = recorder::discard_saved(&recorder::folder(&app)?, &path)?;
     current.closed.store(true, SeqCst);
     *current = Arc::default();
     Ok(neighbors)
@@ -137,7 +159,7 @@ async fn load(
         level: AtomicU32::new(1f32.to_bits()),
         enhanced,
         audio: Some(clip.clone()),
-        source: Some(p.to_owned()),
+        source: Mutex::new(Some(p.to_owned())),
         ..Default::default()
     });
     player.volume.store(75, SeqCst);
@@ -290,6 +312,7 @@ fn main() {
             save_wav,
             unload,
             discard_take,
+            rename_recording,
             recorder::record,
             recorder::mic_check,
             recorder::meter,

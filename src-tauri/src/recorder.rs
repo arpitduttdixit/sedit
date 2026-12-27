@@ -1,6 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
         Arc, Mutex,
@@ -30,7 +30,9 @@ pub fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
         .map_err(|e| e.to_string())?
         .join("SEDIT"))
 }
-fn take_timestamp(path: &std::path::Path) -> Option<i64> {
+mod names;
+
+fn original_timestamp(path: &Path) -> Option<i64> {
     path.file_name()?
         .to_str()?
         .strip_prefix("Take ")?
@@ -38,6 +40,18 @@ fn take_timestamp(path: &std::path::Path) -> Option<i64> {
         .parse()
         .ok()
 }
+
+fn take_timestamp(path: &Path) -> Option<i64> {
+    original_timestamp(path).or_else(|| names::saved_timestamp(path))
+}
+
+fn audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "wav" | "mp3" | "flac"))
+}
+
+pub use names::rename_recording;
 
 // Only recordings created in SEDIT's own dated or legacy folder may be discarded.
 pub fn managed_take(root: &std::path::Path, path: &std::path::Path) -> bool {
@@ -123,15 +137,13 @@ fn audio_files(dir: &std::path::Path) -> Result<Vec<String>> {
             continue;
         }
         let path = entry.path();
-        if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "wav" | "mp3" | "flac"))
-        {
+        if audio_file(&path) {
             files.push(path.to_string_lossy().into_owned());
         }
     }
+    // Keep takes in capture order even when a custom name sorts differently.
     files.sort_unstable_by(|a, b| b.cmp(a));
+    files.sort_by_cached_key(|file| std::cmp::Reverse(take_timestamp(Path::new(file))));
     Ok(files)
 }
 
