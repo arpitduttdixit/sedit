@@ -5,6 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   AudioLines,
+  Drum,
   ArrowLeft,
   Mic,
   Download,
@@ -31,10 +32,28 @@ import {
 } from "lucide-react";
 import "@fontsource-variable/manrope";
 import "./style.css";
+import {
+  LiveDrums,
+  useBeatEditor,
+  PlaybackDrums,
+  DrumExport,
+  type DrumMix,
+  defaultMix,
+} from "./Drums";
 import { RecordingLibrary, type RecordingFolder } from "./RecordingLibrary";
-import { StudioPanel, MicCheck, type Settings, type Report } from "./Studio";
+import {
+  StudioPanel,
+  RecordingEnhancement,
+  useRecordingEnhancement,
+  MicCheck,
+  RestorationProgress,
+  type Settings,
+  type Report,
+} from "./Studio";
 type Effect = boolean | (Settings & { enhanced: boolean; matched: boolean });
+type PendingEnhancement = { playerId: number; path: string; preset: Settings };
 type Info = {
+  player_id: number;
   studio: Report | null;
   enhanced_peaks: number[] | null;
   name: string;
@@ -43,6 +62,7 @@ type Info = {
   channels: number;
   peaks: number[];
   discardable: boolean;
+  has_drums: boolean;
 };
 function clock(t: number, ms = false) {
   const n = Math.round(t * 1000);
@@ -168,6 +188,9 @@ function App() {
     [recording, rec] = useState(false),
     [paused, pause] = useState(false),
     [micReady, setMicReady] = useState(false),
+    [beat, setBeat] = useState(0),
+    [drumMix, setDrumMix] = useState(defaultMix),
+    [exportDrums, showExportDrums] = useState(false),
     [finishing, setFinishing] = useState<"save" | "discard" | null>(null),
     [elapsed, elapsedSet] = useState(0),
     [peaks, historySet] = useState<number[]>([]),
@@ -175,14 +198,20 @@ function App() {
     [effect, setEffect] = useState<Effect>(false),
     [studioOpen, showStudio] = useState(false),
     [processing, setProcessing] = useState(false),
+    [restoring, setRestoring] = useState(false),
     [from, left] = useState(0),
     [to, right] = useState<number | null>(null),
     [notice, notify] = useState("");
   const settings = typeof effect === "object" ? effect : undefined;
   const clean = effect === true;
+  const enhancement = useRecordingEnhancement();
+  const drums = useBeatEditor(warn);
+  // record() waits until capture ends. Use the choice at Stop, even after a mid-take change.
+  const enhanceOnSave = useRef<Settings | null>(null);
   const capturing = useRef(false);
   const checking = useRef(false);
-  type Reading = [boolean, number, number, string, string, number];
+  type Reading = [boolean, number, number, string, string, number, number];
+  const drumMixes = useRef(new Map<string, DrumMix>());
   const libraryRequest = useRef(0);
   const recentRequest = useRef(0);
   async function refreshLibrary() {
@@ -210,7 +239,8 @@ function App() {
       .then(inputs)
       .catch(() => inputs([]));
   }
-  const [loadedPath, setLoadedPath] = useState("");
+  const activeEnhancement = useRef<PendingEnhancement | null>(null);
+  const [pending, setPending] = useState<Settings | null>(null);
   const edits = useRef(new Map<string, [Effect, number, number | null]>());
   const [lastPath, setLastPath] = useState(() => {
     try {
@@ -238,6 +268,11 @@ function App() {
         name,
       });
       if (next === file) return;
+      const mix = drumMixes.current.get(file);
+      drumMixes.current.delete(file);
+      if (mix) drumMixes.current.set(next, mix);
+      if (activeEnhancement.current?.path === file)
+        activeEnhancement.current.path = next;
       const edit = edits.current.get(file);
       edits.current.delete(file);
       if (edit) edits.current.set(next, edit);
@@ -274,7 +309,8 @@ function App() {
           const [fx, a, b] = edits.current.get(file) ?? [false, 0, null];
           await loadIntoEditor(file, fx, a, b, false);
           return;
-        } catch {
+        } catch (e) {
+          if (String(e) === "Restoration cancelled.") return;
           // The saved recording may have been moved or deleted since the last launch.
         }
       }
@@ -295,6 +331,7 @@ function App() {
   async function home() {
     if (lock.current || capturing.current) return;
     await control({ play: false });
+    cancelEnhancement();
     await invoke("unload");
     setEditorScreen(false);
     set(undefined);
@@ -303,11 +340,30 @@ function App() {
     notify("");
     refresh();
   }
+  function beatEditor() {
+    if (lock.current || capturing.current) return;
+    warn("");
+    setRecordingScreen(true);
+    drums.expand(true);
+  }
+  async function togglePause() {
+    try {
+      if (paused) await drums.prepareResume();
+      await invoke("meter", { pause: !paused });
+      if (!paused) drums.enterPause(beat > 0);
+      pause(!paused);
+    } catch (e) {
+      warn(String(e));
+    }
+  }
   async function start() {
     if (lock.current || capturing.current) return;
+    cancelEnhancement();
     capturing.current = true;
+    enhanceOnSave.current = null;
     warn("");
     notify("");
+    setBeat(0);
     setRecordingScreen(true);
     rec(true);
     setMicReady(false);
@@ -320,23 +376,29 @@ function App() {
     let problem = "";
     try {
       await control({ play: false });
-      await invoke("record", { device, requestedRate: preferredRate || null });
+      await drums.stopPreview();
+      drums.expand(false);
+      await invoke("record", {
+        device,
+        requestedRate: preferredRate || null,
+        groove: drums.selected,
+        drumVolume: drums.volume,
+      });
     } catch (e) {
       problem = String(e);
     } finally {
       const result = await invoke<Reading>("meter");
       capturing.current = false;
+      drums.reset();
       rec(false);
+      setBeat(0);
       setFinishing(null);
       setMicReady(false);
       setActualRate(0);
       if (result[3]) {
         setRecordingScreen(false);
-        await load(result[3]);
         void refreshLibrary();
-        notify(
-          "Original saved in ~/Music/SEDIT/" + result[3].split("/").at(-2),
-        );
+        await openSavedTake(result[3], enhanceOnSave.current);
       } else {
         pause(false);
         elapsedSet(0);
@@ -350,8 +412,9 @@ function App() {
     if (!recording) return;
     let cancelled = false;
     const id = setInterval(async () => {
-      const [active, t, v, , , rate] = await invoke<Reading>("meter");
+      const [active, t, v, , , rate, pulse] = await invoke<Reading>("meter");
       if (cancelled || !active || !capturing.current) return;
+      setBeat(pulse ?? 0);
       setActualRate(rate);
       setMicReady(rate > 0);
       elapsedSet(t);
@@ -365,8 +428,11 @@ function App() {
   }, [recording, paused]);
   async function finishRecording(action: "save" | "discard") {
     if (finishing || !micReady) return;
+    enhanceOnSave.current =
+      action === "save" && enhancement.enabled ? enhancement.value : null;
     setFinishing(action);
     try {
+      await drums.stopPreview();
       await invoke(
         "meter",
         action === "discard" ? { discard: true } : { stop: true },
@@ -394,8 +460,10 @@ function App() {
         discardCancel.current?.focus();
       });
       if (!confirmed) return;
+      cancelEnhancement();
       const neighbors = await invoke<string[]>("discard_take");
       edits.current.delete(path);
+      drumMixes.current.delete(path);
       if (lastPath === path) rememberPath("");
       set(undefined);
       source("");
@@ -420,7 +488,8 @@ function App() {
           const [fx, a, b] = edits.current.get(file) ?? [false, 0, null];
           await loadIntoEditor(file, fx, a, b, false);
           return;
-        } catch {
+        } catch (e) {
+          if (String(e) === "Restoration cancelled.") return;
           // A recording may have been moved or damaged since the library was scanned.
         }
       }
@@ -432,7 +501,14 @@ function App() {
       loading(false);
     }
   }
-  async function save() {
+  function changeDrums(mix: DrumMix) {
+    if (lock.current) return;
+    setDrumMix(mix);
+    drumMixes.current.set(path, mix);
+    void control({ drumVolume: mix.enabled ? mix.volume : 0 });
+  }
+  async function save(includeDrums = false) {
+    showExportDrums(false);
     if (!clip || lock.current) return;
     lock.current = true;
     loading(true);
@@ -441,11 +517,19 @@ function App() {
       const dest = await saveDialog({
         defaultPath:
           clip.name.replace(/\.[^.]*$/, "") +
-          (settings?.enhanced ? " - enhanced.wav" : " - edit.wav"),
+          (includeDrums ? " - drums" : "") +
+          (settings?.enhanced
+            ? settings.restore
+              ? " - restored.wav"
+              : " - enhanced.wav"
+            : " - edit.wav"),
         filters: [{ name: "WAV", extensions: ["wav"] }],
       });
       if (dest) {
-        await invoke("save_wav", { path: dest });
+        await invoke("save_wav", {
+          path: dest,
+          drumVolume: includeDrums ? drumMix.volume : null,
+        });
         notify("Saved " + dest.split("/").pop());
       }
     } catch (e) {
@@ -455,22 +539,80 @@ function App() {
       loading(false);
     }
   }
-  async function load(
+  function cancelEnhancement() {
+    const job = activeEnhancement.current;
+    if (!job) return;
+    activeEnhancement.current = null;
+    setPending(null);
+    showStudio(false);
+    void invoke("enhancement_progress", {
+      playerId: job.playerId,
+      cancel: true,
+    }).catch((e) => warn(String(e)));
+  }
+  async function enhanceSavedTake(job: PendingEnhancement) {
+    activeEnhancement.current = job;
+    setPending(job.preset);
+    showStudio(true);
+    try {
+      const result = await invoke<Pick<Info, "studio" | "enhanced_peaks">>(
+        "enhance_saved",
+        {
+          playerId: job.playerId,
+          settings: job.preset,
+        },
+      );
+      if (activeEnhancement.current !== job) return;
+      // Don't reload, seek, or change the level of an original already playing.
+      const fx = { ...job.preset, enhanced: false, matched: false };
+      edits.current.set(job.path, [fx, 0, null]);
+      set((current) =>
+        current?.player_id === job.playerId
+          ? { ...current, ...result }
+          : current,
+      );
+      setEffect(fx);
+      notify("Enhanced version ready. Press B to listen.");
+    } catch (e) {
+      if (activeEnhancement.current !== job) return;
+      showStudio(false);
+      warn("Enhancement failed. Your original is available. " + String(e));
+    } finally {
+      if (activeEnhancement.current === job) {
+        activeEnhancement.current = null;
+        setPending(null);
+      }
+    }
+  }
+  function openSavedTake(file: string, preset: Settings | null) {
+    return withLoading(async () => {
+      notify("Original saved in ~/Music/SEDIT/" + file.split("/").at(-2));
+      const playerId = await loadIntoEditor(file, false, 0, null, false);
+      if (preset) void enhanceSavedTake({ playerId, path: file, preset });
+    });
+  }
+  function load(
     path: string,
     fx: Effect = false,
     a = 0,
     b: number | null = null,
     keep = false,
   ) {
+    return withLoading(async () => {
+      await loadIntoEditor(path, fx, a, b, keep);
+    });
+  }
+  async function withLoading(task: () => Promise<void>) {
     if (lock.current || capturing.current) return;
     lock.current = true;
     loading(true);
     warn("");
     notify("");
     try {
-      await loadIntoEditor(path, fx, a, b, keep);
+      await task();
     } catch (e) {
-      warn(String(e));
+      if (String(e) === "Restoration cancelled.") notify(String(e));
+      else warn(String(e));
     } finally {
       loading(false);
       lock.current = false;
@@ -484,24 +626,32 @@ function App() {
     keep: boolean,
   ) {
     await control({ play: false });
+    cancelEnhancement();
     const studio = typeof fx === "object" ? fx : undefined;
     setProcessing(!!studio);
+    setRestoring(!!studio?.restore);
     const data = await invoke<Info>("load", {
       path,
       clean: fx === true,
       settings: studio ?? null,
       start: a,
       end: b,
-    }).finally(() => setProcessing(false));
+    }).finally(() => {
+      setProcessing(false);
+      setRestoring(false);
+    });
     if (studio && (!studio.enhanced || !studio.matched))
       await invoke("audition", {
         enhanced: studio.enhanced,
         matched: studio.matched,
       });
+    const mix = drumMixes.current.get(path) ?? defaultMix;
+    if (data.has_drums)
+      await control({ drumVolume: mix.enabled ? mix.volume : 0 });
+    setDrumMix(mix);
     edits.current.set(path, [fx, a, b]);
     rememberPath(path);
     set(data);
-    setLoadedPath(path);
     setEditorScreen(true);
     source(path);
     setEffect(fx);
@@ -522,6 +672,7 @@ function App() {
       lastVol.current = 75;
       tick(0);
     }
+    return data.player_id;
   }
   async function compare(enhanced: boolean, matched: boolean) {
     if (!settings || lock.current) return;
@@ -588,6 +739,7 @@ function App() {
     function key(e: KeyboardEvent) {
       if (
         checking.current ||
+        exportDrums ||
         help.current?.open ||
         discardDialog.current?.open ||
         busy ||
@@ -672,12 +824,23 @@ function App() {
           </>
         )}
         {recordingScreen && !recording && (
-          <button onClick={() => setRecordingScreen(false)}>
+          <button
+            onClick={() => {
+              drums.reset();
+              setRecordingScreen(false);
+            }}
+          >
             <ArrowLeft />
             Back
           </button>
         )}
         <div className="fill" />
+        {(!editorScreen || recordingScreen) && (
+          <RecordingEnhancement
+            choice={enhancement}
+            disabled={busy || !!finishing}
+          />
+        )}
         {!recordingScreen && (
           <button
             title="Keyboard shortcuts"
@@ -694,7 +857,13 @@ function App() {
               Open audio
             </button>
             {clip && (
-              <button className="open" disabled={busy} onClick={save}>
+              <button
+                className="open"
+                disabled={busy}
+                onClick={() =>
+                  clip.has_drums ? showExportDrums(true) : void save()
+                }
+              >
                 <Download />
                 Export WAV
               </button>
@@ -726,7 +895,11 @@ function App() {
           />
         )}
         {recordingScreen ? (
-          <main className="studio tracking">
+          <main
+            className={
+              "studio tracking" + (drums.expanded ? " editing-beat" : "")
+            }
+          >
             <div className="status">
               <em />
               {!recording
@@ -768,8 +941,14 @@ function App() {
                   {actualRate / 1000} kHz · 24-bit
                 </span>
               )}
-              {peaks.at(-1) ? Math.round(20 * Math.log10(peaks.at(-1)!)) : "−∞"}{" "}
-              dBFS
+              {recording && (
+                <span>
+                  {peaks.at(-1)
+                    ? Math.round(20 * Math.log10(peaks.at(-1)!))
+                    : "−∞"}{" "}
+                  dBFS
+                </span>
+              )}
             </div>
             <div className="meter">
               <div
@@ -808,6 +987,14 @@ function App() {
                 onChange={setPreferredRate}
               />
             )}
+            <LiveDrums
+              editor={drums}
+              recording={recording}
+              ready={recording && micReady}
+              beat={beat}
+              paused={paused}
+              finishing={!!finishing}
+            />
             <div className="actions">
               {!recording ? (
                 <button className="record" onClick={start}>
@@ -818,10 +1005,7 @@ function App() {
                 <>
                   <button
                     disabled={!elapsed || !!finishing}
-                    onClick={() => {
-                      void invoke("meter", { pause: !paused });
-                      pause(!paused);
-                    }}
+                    onClick={togglePause}
                   >
                     {paused ? <Play /> : <Pause />}
                     {paused ? "Resume" : "Pause"}
@@ -852,6 +1036,13 @@ function App() {
             <div className="row">
               <h2>Start a session</h2>
               <div className="fill" />
+              <button
+                className="beat-launch"
+                disabled={busy}
+                onClick={beatEditor}
+              >
+                <Drum /> Beat editor
+              </button>
               <button
                 disabled={busy || (!lastPath && recent.length === 0)}
                 onClick={resumeSession}
@@ -1008,8 +1199,15 @@ function App() {
                     <div className="row">
                       <h1 title={clip?.name}>{takeName(path)}</h1>
                       {clean && <b>CLEAN</b>}
+                      {pending && <b>ORIGINAL</b>}
                       {settings && (
-                        <b>{settings.enhanced ? "ENHANCED" : "ORIGINAL"}</b>
+                        <b>
+                          {settings.enhanced
+                            ? settings.restore
+                              ? "AI VOCALS"
+                              : "ENHANCED"
+                            : "ORIGINAL"}
+                        </b>
                       )}
                     </div>
                     <small>
@@ -1030,7 +1228,7 @@ function App() {
                 <div className="editbar">
                   <button
                     className="studio-toggle"
-                    disabled={busy}
+                    disabled={busy || !!pending}
                     aria-expanded={studioOpen}
                     onClick={() => showStudio(!studioOpen)}
                   >
@@ -1069,10 +1267,17 @@ function App() {
                 </div>
                 {studioOpen && (
                   <StudioPanel
-                    key={loadedPath}
-                    settings={settings}
+                    key={clip.player_id}
+                    pending={pending !== null}
+                    playerId={clip.player_id}
+                    cancel={() => {
+                      cancelEnhancement();
+                      notify("Enhancement cancelled. Original saved.");
+                    }}
+                    available={enhancement.available}
+                    settings={settings ?? pending ?? undefined}
                     report={clip.studio}
-                    busy={busy}
+                    busy={busy || !!pending}
                     enhanced={!!settings?.enhanced}
                     matched={settings?.matched ?? true}
                     compare={compare}
@@ -1094,6 +1299,14 @@ function App() {
                 <article>
                   <div className="toolbar">
                     <AudioLines color="#b99eff" /> Waveform{" "}
+                    <div className="fill" />
+                    {clip.has_drums && (
+                      <PlaybackDrums
+                        mix={drumMix}
+                        change={changeDrums}
+                        busy={busy}
+                      />
+                    )}
                     <div className="fill" />
                     <button
                       title="Zoom out"
@@ -1270,9 +1483,19 @@ function App() {
             ? "A / B to compare · Export " +
               (settings.enhanced ? "enhanced" : "original") +
               " as a copy"
-            : "Seek on the waveform to trim · Export saves a copy"
+            : pending
+              ? "Enhancing · Export saves the original"
+              : "Seek on the waveform to trim · Export saves a copy"
           : "Local audio · 24-bit WAV recording"}
       </footer>
+      {exportDrums && (
+        <DrumExport
+          volume={drumMix.volume}
+          save={save}
+          close={() => showExportDrums(false)}
+        />
+      )}
+      {restoring && <RestorationProgress />}
       {drag && (
         <aside>
           <Upload />

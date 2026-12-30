@@ -13,24 +13,53 @@ fn native_path(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid recording path.".into())
 }
 
-pub(super) fn saved_timestamp(path: &Path) -> Option<i64> {
-    if path.extension()? != "wav" {
-        return None;
-    }
+pub(super) fn read_attribute(path: &Path, key: &std::ffi::CStr, max: usize) -> Option<Vec<u8>> {
     let path = native_path(path).ok()?;
-    let mut bytes = [0_u8; 8];
-    // SAFETY: both C strings live through the call, which writes at most eight bytes.
+    let mut bytes = vec![0; max];
+    // SAFETY: both C strings live through the call, which writes at most max bytes.
     let n = unsafe {
         libc::getxattr(
             path.as_ptr(),
-            CAPTURE_TIME.as_ptr(),
+            key.as_ptr(),
             bytes.as_mut_ptr().cast(),
             bytes.len(),
             0,
             libc::XATTR_NOFOLLOW,
         )
     };
-    (n == bytes.len() as isize).then(|| i64::from_be_bytes(bytes))
+    if n <= 0 {
+        return None;
+    }
+    bytes.truncate(n as usize);
+    Some(bytes)
+}
+
+pub(super) fn write_attribute(path: &Path, key: &std::ffi::CStr, bytes: &[u8]) -> Result<()> {
+    let path = native_path(path)?;
+    // SAFETY: the input slice and both C strings are valid for this call.
+    if unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            key.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn saved_timestamp(path: &Path) -> Option<i64> {
+    if path.extension()? != "wav" {
+        return None;
+    }
+    Some(i64::from_be_bytes(
+        read_attribute(path, CAPTURE_TIME, 8)?.try_into().ok()?,
+    ))
 }
 
 fn library_file(root: &Path, path: &Path) -> bool {
@@ -86,24 +115,8 @@ pub fn rename_recording(root: &Path, path: &Path, name: &str) -> Result<PathBuf>
     // Set the attribute before the first rename. Even if the rename fails, the
     // timestamp still matches the original filename. Audio data is never rewritten.
     if let Some(stamp) = original_timestamp(path) {
-        let bytes = stamp.to_be_bytes();
-        // SAFETY: the attribute value and both C strings are valid for this call.
-        if unsafe {
-            libc::setxattr(
-                from.as_ptr(),
-                CAPTURE_TIME.as_ptr(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(format!(
-                "Could not preserve the recording date. {}",
-                io::Error::last_os_error()
-            ));
-        }
+        write_attribute(path, CAPTURE_TIME, &stamp.to_be_bytes())
+            .map_err(|e| format!("Could not preserve the recording date. {e}"))?;
     }
     // SAFETY: both paths are live C strings. The filesystem checks for collisions
     // atomically, including case-insensitive and Unicode-equivalent names.

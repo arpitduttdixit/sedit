@@ -1,5 +1,5 @@
 //! Offline, stereo-linked processing. The capture and playback callbacks never run this code.
-use crate::audio::Clip;
+use crate::{audio::Clip, restoration};
 use ebur128::{EbuR128, Mode};
 use realfft::{num_complex::Complex32, RealFftPlanner};
 use std::f32::consts::TAU;
@@ -17,6 +17,8 @@ pub struct Settings {
     source: Source,
     strength: u8,
     normalize: bool,
+    #[serde(default)]
+    pub restore: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -47,12 +49,18 @@ struct Level {
     peak: f32,
 }
 
+#[cfg(test)]
 fn measure(clip: &Clip) -> Result<Level, String> {
+    measure_with_job(clip, &restoration::Job::default())
+}
+
+fn measure_with_job(clip: &Clip, job: &restoration::Job) -> Result<Level, String> {
     let err = |_| "Could not measure the audio level.".to_string();
     let mut meter =
         EbuR128::new(clip.channels as u32, clip.rate, Mode::I | Mode::TRUE_PEAK).map_err(err)?;
     let mut mono = Vec::with_capacity(4096);
     for frames in clip.frames.chunks(4096) {
+        job.check()?;
         let samples = if clip.channels == 1 {
             mono.clear();
             mono.extend(frames.iter().map(|f| f[0]));
@@ -77,22 +85,54 @@ fn measure(clip: &Clip) -> Result<Level, String> {
     })
 }
 
-pub fn enhance(clip: &Clip, settings: Settings) -> Result<Version, String> {
+#[cfg(test)]
+fn enhance(clip: &Clip, settings: Settings) -> Result<Version, String> {
+    render(clip, settings, None, &restoration::Job::default())
+}
+
+pub fn render(
+    clip: &Clip,
+    settings: Settings,
+    model: Option<&std::path::Path>,
+    job: &restoration::Job,
+) -> Result<Version, String> {
     if !(8000..=192000).contains(&clip.rate) || !(1..=100).contains(&settings.strength) {
         return Err("Choose 1–100% strength and a sample rate from 8 to 192 kHz.".into());
     }
     let amount = settings.strength as f32 / 100.;
-    let input = measure(clip)?;
+    let input = measure_with_job(clip, job)?;
     let mut audio = Clip {
         frames: vec![[0.; 2]; clip.frames.len()],
         rate: clip.rate,
         channels: clip.channels,
     };
-    let (noise_profile, de_essed) = spectral(clip, &mut audio, settings.source, amount)?;
-    if let Some(lufs) = input.lufs {
-        compress(&mut audio, settings.source, amount, lufs);
-    }
-    let processed = measure(&audio)?;
+    let (noise_profile, de_essed) = if settings.restore {
+        if settings.source != Source::Vocals {
+            return Err("AI restoration is for solo vocals.".into());
+        }
+        let path = model.ok_or("This build does not include AI vocals.")?;
+        let prediction = restoration::restore(clip, path, job)?;
+        let restored = measure_with_job(&prediction, job)?;
+        if restored.peak < 1e-7 {
+            return Err("No vocals detected. Try the regular Vocals setting.".into());
+        }
+        let trim = input
+            .lufs
+            .zip(restored.lufs)
+            .map_or(0., |(a, b)| (a - b).clamp(-18., 18.));
+        let guide = Guide {
+            prediction: &prediction,
+            scale: linear(trim),
+        };
+        spectral(clip, &mut audio, settings.source, amount, Some(guide), job)?
+    } else {
+        let result = spectral(clip, &mut audio, settings.source, amount, None, job)?;
+        if let Some(lufs) = input.lufs {
+            compress(&mut audio, settings.source, amount, lufs);
+        }
+        result
+    };
+    let processed = measure_with_job(&audio, job)?;
     // Don't bring digital silence or a nearly silent room up to programme level.
     let desired = match (input.lufs, processed.lufs) {
         (Some(a), Some(b)) if a > -55. => {
@@ -111,7 +151,7 @@ pub fn enhance(clip: &Clip, settings: Settings) -> Result<Version, String> {
     }
     // Absolute loudness gating can change after normalization.
     let output_lufs = if adjustment.abs() > 0.1 {
-        measure(&audio)?.lufs
+        measure_with_job(&audio, job)?.lufs
     } else {
         processed.lufs.map(|v| v + adjustment)
     };
@@ -221,11 +261,44 @@ impl Bands {
     }
 }
 
+struct Guide<'a> {
+    prediction: &'a Clip,
+    scale: f32,
+}
+
+// Compare local band energy, never sum the model's waveform with the original.
+// The same real, positive gain is applied to both original complex spectra.
+// Pool adjacent bins to tolerate small harmonic shifts. Open quickly on note
+// attacks, back off slowly to avoid chopping breaths, vibrato and note tails.
+fn guided_gains(
+    original: &[f32],
+    predicted: &[f32],
+    gains: &mut [f32],
+    scale: f32,
+    amount: f32,
+    hop_seconds: f32,
+) {
+    let open = 1. - (-hop_seconds / 0.009).exp();
+    let close = 1. - (-hop_seconds / 0.085).exp();
+    for (k, g) in gains.iter_mut().enumerate() {
+        let range = k.saturating_sub(2)..(k + 3).min(original.len());
+        let dry = original[range.clone()].iter().sum::<f32>();
+        let voice = predicted[range].iter().sum::<f32>();
+        // A small margin leaves bands that the model mostly retained untouched.
+        // Even at full strength suppress by at most 16 dB and never add energy.
+        let ratio = scale * (voice / (dry + 1e-15)).sqrt();
+        let target = 1. - amount * (1. - (ratio * 1.25).clamp(0.16, 1.));
+        *g += (target - *g) * if target > *g { open } else { close };
+    }
+}
+
 fn spectral(
     input: &Clip,
     output: &mut Clip,
     source: Source,
     amount: f32,
+    guide: Option<Guide<'_>>,
+    job: &restoration::Job,
 ) -> Result<(bool, bool), String> {
     let n = (input.rate as usize / 32).next_power_of_two();
     let hop = n / 4;
@@ -242,7 +315,8 @@ fn spectral(
         .collect();
     let mut power = vec![0.; n / 2 + 1];
     let fft_error = |_| "Could not process this frequency window.".to_string();
-    let analyze = |start: isize,
+    let analyze = |clip: &Clip,
+                   start: isize,
                    time: &mut [f32],
                    spectra: &mut [Vec<Complex32>; 2],
                    power: &mut [f32],
@@ -251,7 +325,7 @@ fn spectral(
         power.fill(0.);
         for (ch, spectrum) in spectra.iter_mut().enumerate().take(input.channels) {
             for (j, v) in time.iter_mut().enumerate() {
-                *v = input
+                *v = clip
                     .frames
                     .get((start + j as isize) as usize)
                     .map_or(0., |f| f[ch] * window[j]);
@@ -265,10 +339,15 @@ fn spectral(
         }
         Ok(())
     };
-    let quiet = profile_windows(input, n);
+    let quiet = if guide.is_none() {
+        profile_windows(input, n)
+    } else {
+        vec![]
+    };
     let mut noise = vec![0.; power.len()];
     for &start in &quiet {
         analyze(
+            input,
             start as isize,
             &mut time,
             &mut spectra,
@@ -283,18 +362,21 @@ fn spectral(
     let mut avg = vec![0.; power.len()];
     let step = (input.frames.len() / 128).max(n);
     let mut count = 0;
-    for start in (0..input.frames.len()).step_by(step) {
-        analyze(
-            start as isize,
-            &mut time,
-            &mut spectra,
-            &mut power,
-            &mut scratch,
-        )?;
-        for (a, p) in avg.iter_mut().zip(&power) {
-            *a += p;
+    if guide.is_none() {
+        for start in (0..input.frames.len()).step_by(step) {
+            analyze(
+                input,
+                start as isize,
+                &mut time,
+                &mut spectra,
+                &mut power,
+                &mut scratch,
+            )?;
+            for (a, p) in avg.iter_mut().zip(&power) {
+                *a += p;
+            }
+            count += 1;
         }
-        count += 1;
     }
     let bands = Bands::sum(&avg, bin);
     let total = bands.total().max(1e-10);
@@ -318,6 +400,7 @@ fn spectral(
             (1. + amount * (highpass - 1.)) * linear(amount * db)
         })
         .collect();
+    let mut guide_power = vec![0.; power.len()];
     let mut gains = vec![1.; power.len()];
     let floor = linear(-max_cut * amount);
     let mut ess = 0f32;
@@ -326,8 +409,35 @@ fn spectral(
     // even on the first and last sample. No time shift or clipped tails.
     for anchor in (0..input.frames.len() + 3 * hop).step_by(hop) {
         let start = anchor as isize - (3 * hop) as isize;
-        analyze(start, &mut time, &mut spectra, &mut power, &mut scratch)?;
-        if source == Source::Vocals && input.rate >= 12000 {
+        job.check()?;
+        if let Some(g) = &guide {
+            analyze(
+                g.prediction,
+                start,
+                &mut time,
+                &mut spectra,
+                &mut guide_power,
+                &mut scratch,
+            )?;
+        }
+        analyze(
+            input,
+            start,
+            &mut time,
+            &mut spectra,
+            &mut power,
+            &mut scratch,
+        )?;
+        if let Some(g) = &guide {
+            guided_gains(
+                &power,
+                &guide_power,
+                &mut gains,
+                g.scale,
+                amount,
+                hop as f32 / input.rate as f32,
+            );
+        } else if source == Source::Vocals && input.rate >= 12000 {
             let b = Bands::sum(&power, bin);
             let ratio = b.high / b.total().max(1e-10);
             let target = if b.high > total / count as f32 * 0.002 {
@@ -349,7 +459,11 @@ fn spectral(
                 gains[k] += (target - gains[k]) * if target > gains[k] { 0.9 } else { 0.12 };
             }
             let band = ((k as f32 * bin - 3800.) / 1500.).clamp(0., 1.);
-            let gain = eq[k] * gains[k] * (1. + band * (sibilant_gain - 1.));
+            let gain = if guide.is_some() {
+                gains[k]
+            } else {
+                eq[k] * gains[k] * (1. + band * (sibilant_gain - 1.))
+            };
             for spectrum in spectra.iter_mut().take(input.channels) {
                 spectrum[k] *= gain;
             }
@@ -391,6 +505,7 @@ mod tests {
             source,
             strength: 80,
             normalize: true,
+            restore: false,
         }
     }
     fn rms(frames: &[[f32; 2]]) -> f32 {
@@ -491,10 +606,69 @@ mod tests {
     fn spectral_unity_reconstructs_both_edges() {
         let dry = fixture(44100, 1, |t| (TAU * 120. * t).cos() * 0.2);
         let mut wet = fixture(44100, 1, |_| 0.);
-        spectral(&dry, &mut wet, Source::Both, 0.).unwrap();
+        spectral(
+            &dry,
+            &mut wet,
+            Source::Both,
+            0.,
+            None,
+            &restoration::Job::default(),
+        )
+        .unwrap();
         for (a, b) in wet.frames.iter().zip(dry.frames) {
             assert!((a[0] - b[0]).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn background_enhancement_keeps_original_playing_until_selected() {
+        use std::sync::{atomic::Ordering::SeqCst, Arc};
+        let dry = Arc::new(fixture(16000, 1, |t| 0.35 * (TAU * 440. * t).sin()));
+        let p = crate::Player {
+            audio: Some(dry.clone()),
+            ..Default::default()
+        };
+        p.volume.store(100, SeqCst);
+        p.playing.store(true, SeqCst);
+        p.pos.store(0.25f64.to_bits(), SeqCst);
+        p.drum_volume.store(37, SeqCst);
+        p.repeat.store(true, SeqCst);
+        let result = p.enhance(settings(Source::Both), None).unwrap();
+        assert!(p.playing.load(SeqCst));
+        assert!(p.repeat.load(SeqCst));
+        assert_eq!(p.drum_volume.load(SeqCst), 37);
+        assert_eq!(f64::from_bits(p.pos.load(SeqCst)), 0.25);
+        assert!(std::ptr::eq(p.selected().unwrap(), dry.as_ref()));
+        let mut buf = [0.; 320];
+        crate::render(&dry, &p, &mut buf, 1, 1.);
+        for (sample, frame) in buf.iter().zip(&dry.frames[4000..]) {
+            assert_eq!(*sample, frame[0]);
+        }
+        p.use_enhanced.store(true, SeqCst);
+        assert_eq!(p.selected().unwrap().peaks(), result.enhanced_peaks);
+        assert_ne!(p.selected().unwrap().frames, dry.frames);
+    }
+
+    #[test]
+    fn cancelled_or_failed_enhancement_leaves_the_original_available() {
+        use std::sync::Arc;
+        let dry = Arc::new(fixture(16000, 1, |_| 0.1));
+        let p = crate::Player {
+            audio: Some(dry.clone()),
+            ..Default::default()
+        };
+        let missing_model = Settings {
+            restore: true,
+            ..settings(Source::Vocals)
+        };
+        assert!(p.enhance(missing_model, None).is_err());
+        p.close();
+        assert_eq!(
+            p.enhance(settings(Source::Both), None).err().as_deref(),
+            Some(restoration::CANCELLED)
+        );
+        assert!(p.enhanced.get().is_none());
+        assert!(std::ptr::eq(p.selected().unwrap(), dry.as_ref()));
     }
 
     #[test]
@@ -523,7 +697,7 @@ mod tests {
         };
         let p = Player {
             audio: Some(dry.clone()),
-            enhanced: Some(wet),
+            enhanced: wet.into(),
             ..Default::default()
         };
         p.volume.store(50, SeqCst);
@@ -556,6 +730,7 @@ mod tests {
                 source: Source::Both,
                 strength: 65,
                 normalize: true,
+                restore: false,
             },
         )
         .unwrap();
@@ -584,5 +759,137 @@ mod tests {
             .iter()
             .zip(wet.audio.frames.as_flattened())
             .all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+    #[test]
+    #[ignore = "requires the compiled Core ML resource and a local vocal fixture"]
+    fn native_vocal_roundtrip() {
+        use crate::restoration::Job;
+        use std::path::{Path, PathBuf};
+        let path = std::env::var("SEDIT_VOCAL_FIXTURE").unwrap();
+        let model = std::env::var_os("SEDIT_MODEL")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("models/Renaissance.mlmodelc")
+            });
+        let dry = crate::audio::decode(Path::new(&path)).unwrap();
+        let original = dry.frames.clone();
+        let job = Job::default();
+        let start = std::time::Instant::now();
+        let cfg = Settings {
+            restore: true,
+            strength: 100,
+            ..settings(Source::Vocals)
+        };
+        let v = crate::studio::render(&dry, cfg, Some(&model), &job).unwrap();
+        eprintln!(
+            "{} frames, rate {}, in {:?}",
+            dry.frames.len(),
+            dry.rate,
+            start.elapsed()
+        );
+        assert_eq!(original, dry.frames);
+        assert_eq!(dry.frames.len(), v.audio.frames.len());
+        assert_eq!(dry.rate, v.audio.rate);
+        assert_eq!(dry.channels, v.audio.channels);
+        assert!(v
+            .audio
+            .frames
+            .as_flattened()
+            .iter()
+            .all(|x| x.is_finite() && x.abs() < 0.9));
+        assert!(v.audio.frames.iter().any(|x| x[0].abs() > 0.001));
+        assert_ne!(dry.frames, v.audio.frames);
+        let wav = std::env::temp_dir().join(format!("sedit-restored-{}.wav", std::process::id()));
+        crate::recorder::export(&wav, &v.audio).unwrap();
+        let read = crate::audio::decode(&wav).unwrap();
+        std::fs::remove_file(wav).unwrap();
+        assert_eq!(read.frames.len(), dry.frames.len());
+        assert_eq!(read.rate, dry.rate);
+        assert!(read
+            .frames
+            .as_flattened()
+            .iter()
+            .zip(v.audio.frames.as_flattened())
+            .all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+    #[test]
+    fn ai_uses_original_phase_and_cannot_add_predicted_tones() {
+        let job = restoration::Job::default();
+        let original = fixture(16000, 1, |t| {
+            if t < 0.8 {
+                0.21 * (TAU * 250. * t).sin()
+            } else {
+                0.
+            }
+        });
+        let mut prediction = fixture(16000, 1, |t| 0.25 * (TAU * 1400. * t).sin());
+        for (p, x) in prediction.frames.iter_mut().zip(&original.frames) {
+            p[0] -= x[0];
+            p[1] = p[0];
+        }
+        for amount in [0.5, 0.65, 1.] {
+            let mut filtered = fixture(16000, 1, |_| 0.);
+            spectral(
+                &original,
+                &mut filtered,
+                Source::Vocals,
+                amount,
+                Some(Guide {
+                    prediction: &prediction,
+                    scale: 1.,
+                }),
+                &job,
+            )
+            .unwrap();
+            for (a, b) in original.frames.iter().zip(&filtered.frames) {
+                assert!(
+                    (a[0] - b[0]).abs() < 1e-5,
+                    "prediction changed or cancelled the original"
+                );
+                assert_eq!(b[0], b[1]);
+            }
+            assert!(filtered.frames[14000..].iter().all(|f| *f == [0.; 2]));
+        }
+    }
+
+    #[test]
+    fn guided_mask_reduces_noise_and_preserves_stereo_balance() {
+        let job = restoration::Job::default();
+        let mut original = fixture(48000, 1, |t| {
+            0.1 * (TAU * 375. * t).sin() + 0.05 * (TAU * 3000. * t).sin()
+        });
+        for f in &mut original.frames {
+            f[1] = -0.5 * f[0];
+        }
+        original.channels = 2;
+        let prediction = fixture(48000, 1, |t| 0.1 * (TAU * 375. * t).cos());
+        let mut output = fixture(48000, 1, |_| 0.);
+        output.channels = 2;
+        spectral(
+            &original,
+            &mut output,
+            Source::Vocals,
+            0.65,
+            Some(Guide {
+                prediction: &prediction,
+                scale: 1.,
+            }),
+            &job,
+        )
+        .unwrap();
+        let tone = |clip: &Clip, hz: f32| {
+            clip.frames[24000..45600]
+                .iter()
+                .enumerate()
+                .map(|(i, f)| f[0] * (TAU * hz * (24000 + i) as f32 / 48000.).sin())
+                .sum::<f32>()
+        };
+        assert!(tone(&original, 375.) > 0. && tone(&original, 3000.) > 0.);
+        assert!(tone(&output, 375.) > 0.98 * tone(&original, 375.));
+        assert!(tone(&output, 3000.) < 0.55 * tone(&original, 3000.));
+        assert!(output
+            .frames
+            .iter()
+            .all(|[l, r]| (l * 0.5 + r).abs() < 1e-6));
     }
 }

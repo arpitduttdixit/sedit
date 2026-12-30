@@ -1,14 +1,16 @@
 mod recorder;
+mod restoration;
 mod studio;
 use tauri::Manager;
 mod audio;
 use audio::Clip;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use recorder::beats;
 use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -18,7 +20,12 @@ use tauri::State;
 #[derive(Default)]
 struct Player {
     audio: Option<Arc<Clip>>,
-    enhanced: Option<studio::Version>,
+    drums: Option<beats::Track>,
+    drum_volume: AtomicU32,
+    drum_gain: AtomicU32,
+    id: u32,
+    background: restoration::Job,
+    enhanced: OnceLock<studio::Version>,
     use_enhanced: AtomicBool,
     match_levels: AtomicBool,
     mix: AtomicU32,
@@ -34,6 +41,7 @@ struct Player {
 type Session = Mutex<Arc<Player>>;
 #[derive(serde::Serialize)]
 struct Info {
+    player_id: u32,
     studio: Option<studio::Report>,
     enhanced_peaks: Option<Vec<f32>>,
     name: String,
@@ -42,30 +50,103 @@ struct Info {
     channels: usize,
     peaks: Vec<f32>,
     discardable: bool,
+    has_drums: bool,
 }
 
 #[tauri::command]
-async fn save_wav(path: String, session: State<'_, Session>) -> Result<(), String> {
+async fn save_wav(
+    path: String,
+    drum_volume: Option<u32>,
+    session: State<'_, Session>,
+) -> Result<(), String> {
     let player = session.lock().unwrap().clone();
     let clip = player.selected().ok_or("Open a recording first.")?;
     if !path.to_lowercase().ends_with(".wav") {
         return Err("Use a .wav filename.".into());
     }
-    recorder::export(Path::new(&path), clip)
+    match drum_volume {
+        Some(volume) => {
+            let track = player.drums.as_ref().ok_or("This take has no drum part.")?;
+            recorder::export_mix(Path::new(&path), clip, Some(track), volume)
+        }
+        None => recorder::export(Path::new(&path), clip),
+    }
 }
 impl Player {
+    fn close(&self) {
+        self.closed.store(true, SeqCst);
+        self.background.cancel();
+    }
+
+    // Publish the complete version once. The audio callback can keep reading the
+    // original without waiting for a lock or replacing the stream or playhead.
+    fn enhance(
+        &self,
+        settings: studio::Settings,
+        model: Option<&Path>,
+    ) -> Result<Enhancement, String> {
+        self.background.check()?;
+        let clip = self.audio.as_deref().ok_or("Open a recording first.")?;
+        let version = studio::render(clip, settings, model, &self.background)?;
+        self.background.check()?;
+        let result = Enhancement {
+            studio: version.report,
+            enhanced_peaks: version.audio.peaks(),
+        };
+        self.background.check()?;
+        self.enhanced
+            .set(version)
+            .map_err(|_| "This take already has an enhanced version.")?;
+        Ok(result)
+    }
+
     fn selected(&self) -> Option<&Clip> {
         if self.use_enhanced.load(SeqCst) {
-            self.enhanced.as_ref().map(|v| &v.audio)
+            self.enhanced.get().map(|v| &v.audio)
         } else {
             self.audio.as_deref()
         }
     }
 }
+#[derive(serde::Serialize)]
+struct Enhancement {
+    studio: studio::Report,
+    enhanced_peaks: Vec<f32>,
+}
+
+#[tauri::command]
+async fn enhance_saved(
+    app: tauri::AppHandle,
+    session: State<'_, Session>,
+    player_id: u32,
+    settings: studio::Settings,
+) -> Result<Enhancement, String> {
+    let player = session.lock().unwrap().clone();
+    if player.id != player_id {
+        return Err(restoration::CANCELLED.into());
+    }
+    let model = restoration::path(&app);
+    tauri::async_runtime::spawn_blocking(move || player.enhance(settings, model.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn enhancement_progress(session: State<Session>, player_id: u32, cancel: bool) -> u32 {
+    let player = session.lock().unwrap();
+    if player.id != player_id {
+        return 0;
+    }
+    if cancel {
+        player.background.cancel();
+    }
+    player.background.progress()
+}
+
 #[tauri::command]
 fn audition(session: State<Session>, enhanced: bool, matched: bool) {
     let p = session.lock().unwrap();
-    if p.enhanced.is_some() {
+    if p.enhanced.get().is_some() {
         p.match_levels.store(matched, SeqCst);
         p.use_enhanced.store(enhanced, SeqCst);
         if !p.playing.load(SeqCst) {
@@ -77,7 +158,7 @@ fn audition(session: State<Session>, enhanced: bool, matched: bool) {
 #[tauri::command]
 fn unload(session: State<Session>) {
     let mut current = session.lock().unwrap();
-    current.closed.store(true, SeqCst);
+    current.close();
     *current = Arc::default();
 }
 #[tauri::command]
@@ -108,7 +189,7 @@ fn discard_take(app: tauri::AppHandle, session: State<Session>) -> Result<Vec<St
         .ok_or("Open a recording first.")?;
     current.playing.store(false, SeqCst);
     let neighbors = recorder::discard_saved(&recorder::folder(&app)?, &path)?;
-    current.closed.store(true, SeqCst);
+    current.close();
     *current = Arc::default();
     Ok(neighbors)
 }
@@ -129,15 +210,26 @@ async fn load(
         .to_string_lossy()
         .into_owned();
     let file = p.to_owned();
-    let (clip, enhanced) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-        let mut clip = audio::decode(&file)?;
-        audio::edit(&mut clip, start, end, clean && settings.is_none())?;
-        let enhanced = settings.map(|s| studio::enhance(&clip, s)).transpose()?;
-        Ok((clip, enhanced))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let model = restoration::path(&app);
+    let job = app.state::<Arc<restoration::Job>>().inner().clone();
+    job.reset();
+    let (clip, enhanced, drums) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let mut clip = audio::decode(&file)?;
+            audio::edit(&mut clip, start, end, clean && settings.is_none())?;
+            let enhanced = settings
+                .map(|s| studio::render(&clip, s, model.as_deref(), &job))
+                .transpose()?;
+            job.check()?;
+            let drums = beats::Track::load(&file, clip.rate, start, clip.frames.len());
+            Ok((clip, enhanced, drums))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    static NEXT_PLAYER: AtomicU32 = AtomicU32::new(1);
     let info = Info {
+        player_id: NEXT_PLAYER.fetch_add(1, SeqCst),
+        has_drums: drums.is_some(),
         studio: enhanced.as_ref().map(|v| v.report),
         enhanced_peaks: enhanced.as_ref().map(|v| v.audio.peaks()),
         name,
@@ -150,14 +242,20 @@ async fn load(
     let clip = Arc::new(clip);
     let player = Arc::new(Player {
         use_enhanced: AtomicBool::new(enhanced.is_some()),
-        match_levels: AtomicBool::new(true),
+        match_levels: AtomicBool::new(enhanced.is_some()),
         mix: AtomicU32::new(if enhanced.is_some() {
             1f32.to_bits()
         } else {
             0
         }),
-        level: AtomicU32::new(1f32.to_bits()),
-        enhanced,
+        level: AtomicU32::new(if enhanced.is_some() {
+            1f32.to_bits()
+        } else {
+            0
+        }),
+        id: info.player_id,
+        enhanced: enhanced.map(OnceLock::from).unwrap_or_default(),
+        drums,
         audio: Some(clip.clone()),
         source: Mutex::new(Some(p.to_owned())),
         ..Default::default()
@@ -165,7 +263,7 @@ async fn load(
     player.volume.store(75, SeqCst);
     {
         let mut current = session.lock().unwrap();
-        current.closed.store(true, SeqCst);
+        current.close();
         *current = player.clone();
     }
     thread::spawn(move || {
@@ -221,10 +319,13 @@ fn render(clip: &Clip, p: &Player, buf: &mut [f32], channels: usize, step: f64) 
     let mut pos = f64::from_bits(start) * clip.rate as f64;
     let gain = p.volume.load(SeqCst) as f32 / 100.;
     let end = clip.frames.len() as f64;
+    let enhanced = p.enhanced.get();
     let target = if p.use_enhanced.load(SeqCst) { 1. } else { 0. };
     let matched = if p.match_levels.load(SeqCst) { 1. } else { 0. };
     let mut mix = f32::from_bits(p.mix.load(SeqCst));
     let mut level = f32::from_bits(p.level.load(SeqCst));
+    let drum_target = p.drum_volume.load(SeqCst) as f32 / 100.;
+    let mut drum_gain = f32::from_bits(p.drum_gain.load(SeqCst));
     let ramp = (step * 100. / clip.rate as f64) as f32;
     for samples in buf.chunks_exact_mut(channels) {
         if pos >= end {
@@ -239,12 +340,23 @@ fn render(clip: &Clip, p: &Player, buf: &mut [f32], channels: usize, step: f64) 
         let next = (i + 1).min(clip.frames.len() - 1);
         mix += (target - mix).clamp(-ramp, ramp);
         level += (matched - level).clamp(-ramp, ramp);
+        drum_gain += (drum_target - drum_gain).clamp(-ramp, ramp);
         let frame = |index: usize| {
             let dry = clip.frames[index];
-            let Some(v) = &p.enhanced else { return dry };
-            let a = (1. - mix) * (1. + level * (v.preview[0] - 1.));
-            let b = mix * (1. + level * (v.preview[1] - 1.));
-            std::array::from_fn(|ch| dry[ch] * a + v.audio.frames[index][ch] * b)
+            let audio = if let Some(v) = enhanced {
+                let a = (1. - mix) * (1. + level * (v.preview[0] - 1.));
+                let b = mix * (1. + level * (v.preview[1] - 1.));
+                std::array::from_fn(|ch| dry[ch] * a + v.audio.frames[index][ch] * b)
+            } else {
+                dry
+            };
+            if let Some(track) = &p.drums {
+                if drum_gain > 0. {
+                    let drums = track.sample(index) * drum_gain;
+                    return audio.map(|x| beats::mix(x, drums));
+                }
+            }
+            audio
         };
         let a = frame(i);
         let b = frame(next);
@@ -253,6 +365,7 @@ fn render(clip: &Clip, p: &Player, buf: &mut [f32], channels: usize, step: f64) 
         }
         pos += step;
     }
+    p.drum_gain.store(drum_gain.to_bits(), SeqCst);
     p.mix.store(mix.to_bits(), SeqCst);
     p.level.store(level.to_bits(), SeqCst);
     if p.pos
@@ -270,6 +383,7 @@ fn control(
     seek: Option<f64>,
     play: Option<bool>,
     volume: Option<u32>,
+    drum_volume: Option<u32>,
     repeat: Option<bool>,
 ) -> (f64, bool, bool) {
     let p = session.lock().unwrap();
@@ -278,6 +392,13 @@ fn control(
     }
     if let Some(v) = volume {
         p.volume.store(v.min(100), SeqCst);
+    }
+    if let Some(v) = drum_volume {
+        let v = v.min(100);
+        p.drum_volume.store(v, SeqCst);
+        if !p.playing.load(SeqCst) {
+            p.drum_gain.store((v as f32 / 100.).to_bits(), SeqCst);
+        }
     }
     if let Some(r) = repeat {
         p.repeat.store(r, SeqCst);
@@ -295,7 +416,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Session::default())
+        .manage(Arc::<restoration::Job>::default())
         .manage(recorder::Mic::default())
+        .manage(beats::Preview::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let mic = window.state::<recorder::Mic>();
@@ -308,12 +431,19 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load,
             audition,
+            enhance_saved,
+            enhancement_progress,
+            restoration::restoration_available,
+            restoration::restoration_progress,
             control,
             save_wav,
             unload,
             discard_take,
             rename_recording,
             recorder::record,
+            beats::monitor_beats,
+            beats::preview_beats,
+            beats::preview_step,
             recorder::mic_check,
             recorder::meter,
             recorder::inputs,

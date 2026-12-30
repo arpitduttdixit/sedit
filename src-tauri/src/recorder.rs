@@ -13,6 +13,7 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Default)]
 pub struct Recorder {
     pub active: AtomicBool,
+    beats: beats::Live,
     pub stop: AtomicBool,
     discard: AtomicBool,
     paused: AtomicBool,
@@ -30,6 +31,7 @@ pub fn folder(app: &tauri::AppHandle) -> Result<PathBuf> {
         .map_err(|e| e.to_string())?
         .join("SEDIT"))
 }
+pub mod beats;
 mod names;
 
 fn original_timestamp(path: &Path) -> Option<i64> {
@@ -217,7 +219,7 @@ pub fn meter(
     pause: Option<bool>,
     stop: Option<bool>,
     discard: Option<bool>,
-) -> (bool, f64, f32, String, String, u32) {
+) -> (bool, f64, f32, String, String, u32, i32) {
     if let Some(b) = pause {
         mic.paused.store(b, SeqCst)
     }
@@ -240,6 +242,7 @@ pub fn meter(
         path,
         err,
         mic.rate.load(SeqCst),
+        mic.beats.beat.load(SeqCst),
     )
 }
 fn begin(mic: &Mic) -> Result<()> {
@@ -252,6 +255,8 @@ fn begin(mic: &Mic) -> Result<()> {
     mic.failed.store(false, SeqCst);
     mic.peak.store(0, SeqCst);
     mic.frames.store(0, SeqCst);
+    mic.beats.received.store(0, SeqCst);
+    mic.beats.beat.store(0, SeqCst);
     mic.rate.store(0, SeqCst);
     *mic.result.lock().unwrap() = Default::default();
     Ok(())
@@ -262,11 +267,19 @@ pub async fn record(
     mic: State<'_, Mic>,
     device: String,
     requested_rate: Option<u32>,
+    groove: Option<beats::Groove>,
+    drum_volume: Option<u32>,
 ) -> Result<()> {
+    if groove.is_some_and(|g| !g.valid()) {
+        return Err("Choose a tempo between 50 and 200 BPM.".into());
+    }
     begin(&mic)?;
+    mic.beats
+        .volume
+        .store(drum_volume.unwrap_or(35).min(100), SeqCst);
     let state = mic.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        capture(&state, device, folder(&app)?, requested_rate)
+        capture(&state, device, folder(&app)?, requested_rate, groove)
     })
     .await
     .map_err(|e| e.to_string())
@@ -277,11 +290,19 @@ pub async fn record(
     mic.active.store(false, SeqCst);
     result
 }
-fn capture(mic: &Mic, device: String, dir: PathBuf, requested_rate: Option<u32>) -> Result<()> {
+fn capture(
+    mic: &Mic,
+    device: String,
+    dir: PathBuf,
+    requested_rate: Option<u32>,
+    groove: Option<beats::Groove>,
+) -> Result<()> {
     let ((stream, rx, rate), channels) = open_input(mic, device, requested_rate)?;
     mic.rate.store(rate, SeqCst);
     let path = take_path(&dir, chrono::Local::now())?;
-    drain(mic, path, rate, channels, rx, stream)
+    beats::during_take(mic, &path, groove, || {
+        drain(mic, path.clone(), rate, channels, rx, stream)
+    })
 }
 
 fn open_input(
@@ -550,6 +571,7 @@ fn accept(p: &Recorder, tx: &mut rtrb::Producer<[f32; 2]>, stride: usize, data: 
         return;
     }
     let mut peak = 0f32;
+    let mut accepted = 0;
     for frame in data.chunks_exact(stride) {
         let pair = [frame[0], frame[channels - 1]];
         peak = peak.max(pair[0].abs()).max(pair[1].abs());
@@ -557,7 +579,9 @@ fn accept(p: &Recorder, tx: &mut rtrb::Producer<[f32; 2]>, stride: usize, data: 
             p.failed.store(true, SeqCst);
             break;
         }
+        accepted += 1;
     }
+    p.beats.received.fetch_add(accepted, SeqCst);
     p.peak.fetch_max(peak.to_bits(), SeqCst);
 }
 fn drain<T>(
@@ -645,9 +669,19 @@ fn write_frame(out: &mut Writer, frame: [f32; 2], channels: usize) -> Result<()>
     Ok(())
 }
 pub fn export(path: &std::path::Path, clip: &crate::Clip) -> Result<()> {
+    export_mix(path, clip, None, 0)
+}
+pub fn export_mix(
+    path: &Path,
+    clip: &crate::Clip,
+    track: Option<&beats::Track>,
+    volume: u32,
+) -> Result<()> {
     let mut out = writer(path, clip.rate, clip.channels)?;
-    for frame in &clip.frames {
-        write_frame(&mut out, *frame, clip.channels)?
+    let gain = volume.min(100) as f32 / 100.;
+    for (i, frame) in clip.frames.iter().enumerate() {
+        let drums = track.map_or(0., |t| t.sample(i) * gain);
+        write_frame(&mut out, frame.map(|x| beats::mix(x, drums)), clip.channels)?
     }
     out.finalize().map_err(|e| e.to_string())
 }

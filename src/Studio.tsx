@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Mic, WandSparkles, X } from "lucide-react";
 
@@ -6,6 +6,7 @@ export type Settings = {
   source: "vocals" | "guitar" | "both";
   strength: number;
   normalize: boolean;
+  restore: boolean;
 };
 
 export type Report = {
@@ -16,13 +17,194 @@ export type Report = {
   peakDb: number | null;
 };
 
-const defaults: Settings = { source: "both", strength: 65, normalize: true };
+const defaults: Settings = {
+  source: "both",
+  strength: 65,
+  normalize: true,
+  restore: false,
+};
+
+type Mode = Settings["source"] | "restore";
+function preset(mode: Mode): Settings {
+  return mode === "restore"
+    ? { ...defaults, source: "vocals", restore: true }
+    : { ...defaults, source: mode };
+}
+
+function ModeSelect({
+  value,
+  onChange,
+  available,
+  disabled,
+  label,
+}: {
+  value: Settings;
+  onChange: (value: Settings) => void;
+  available: boolean;
+  disabled: boolean;
+  label: string;
+}) {
+  return (
+    <select
+      aria-label={label}
+      value={value.restore ? "restore" : value.source}
+      disabled={disabled}
+      onChange={(e) => {
+        const { source, restore } = preset(e.target.value as Mode);
+        onChange({ ...value, source, restore });
+      }}
+    >
+      <option value="vocals">Vocals</option>
+      <option value="restore" disabled={!available}>
+        {available ? "AI · Solo vocals" : "AI vocals unavailable"}
+      </option>
+      <option value="guitar">Guitar</option>
+      <option value="both">Vocals + guitar</option>
+    </select>
+  );
+}
+
+const preferenceKey = "sedit.enhanceAfterRecording";
+
+function readPreference() {
+  try {
+    const mode = localStorage.getItem(preferenceKey);
+    if (
+      mode === "restore" ||
+      mode === "vocals" ||
+      mode === "guitar" ||
+      mode === "both"
+    )
+      return { enabled: true, value: preset(mode) };
+  } catch {
+    // Preferences can still be changed for this session.
+  }
+  return { enabled: false, value: defaults };
+}
+
+export function useRecordingEnhancement() {
+  const [choice, setChoice] = useState(readPreference);
+  const [available, setAvailable] = useState(false);
+  useEffect(() => {
+    void invoke<boolean>("restoration_available")
+      .catch(() => false)
+      .then((supported) => {
+        setAvailable(supported);
+        if (!supported) {
+          // Never silently swap a remembered AI mode for another effect.
+          setChoice((prev) =>
+            prev.value.restore ? { enabled: false, value: defaults } : prev,
+          );
+        }
+      });
+  }, []);
+  function change(enabled: boolean, value: Settings) {
+    setChoice({ enabled, value });
+    try {
+      if (enabled)
+        localStorage.setItem(
+          preferenceKey,
+          value.restore ? "restore" : value.source,
+        );
+      else localStorage.removeItem(preferenceKey);
+    } catch {
+      // Keep the in-memory preference.
+    }
+  }
+  const enabled = choice.enabled && (!choice.value.restore || available);
+  return { enabled, value: choice.value, available, change };
+}
+
+export function RecordingEnhancement({
+  choice,
+  disabled,
+}: {
+  choice: ReturnType<typeof useRecordingEnhancement>;
+  disabled: boolean;
+}) {
+  const { enabled, value, available, change } = choice;
+  const unavailable = value.restore && !available;
+  return (
+    <div className="recording-enhancement">
+      <button
+        role="switch"
+        aria-label="Enhance after recording"
+        aria-checked={enabled}
+        disabled={disabled || unavailable}
+        onClick={() => change(!enabled, value)}
+      >
+        <span className="switch-track" />
+        <span>
+          Enhance after recording
+          <small>
+            {enabled ? "On · Compare with original" : "Off · Original WAV only"}
+          </small>
+        </span>
+      </button>
+      <ModeSelect
+        label="Enhancement for new recordings"
+        value={value}
+        onChange={(next) => change(enabled, next)}
+        available={available}
+        disabled={disabled || !enabled}
+      />
+    </div>
+  );
+}
 
 function level(value: number | null) {
   return value == null ? "—" : value.toFixed(1);
 }
 
+function EnhancementStatus({
+  playerId,
+  ai,
+  cancel,
+}: {
+  playerId: number;
+  ai: boolean;
+  cancel: () => void;
+}) {
+  const [progress, setProgress] = useState(0);
+  useEffect(() => {
+    if (!ai) return;
+    const id = setInterval(() => {
+      void invoke<number>("enhancement_progress", { playerId, cancel: false })
+        .then(setProgress)
+        .catch(() => clearInterval(id));
+    }, 400);
+    return () => clearInterval(id);
+  }, [ai, playerId]);
+  return (
+    <div className="fx-controls compare">
+      <div className="versions">
+        <button aria-pressed="true" disabled>
+          A · Original
+        </button>
+        <button aria-pressed="false" disabled>
+          B · Enhanced
+        </button>
+      </div>
+      <span className="enhancement-status" role="status">
+        <progress
+          aria-label="Enhancement progress"
+          max={100}
+          value={progress || undefined}
+        />
+        {progress ? "Enhancing " + progress + "%" : "Enhancing…"}
+      </span>
+      <button className="cancel-enhancement" onClick={cancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 export function StudioPanel({
+  playerId,
+  pending,
+  cancel,
+  available,
   settings,
   report,
   busy,
@@ -31,6 +213,10 @@ export function StudioPanel({
   apply,
   compare,
 }: {
+  playerId: number;
+  pending: boolean;
+  cancel: () => void;
+  available: boolean;
   settings?: Settings;
   report: Report | null;
   busy: boolean;
@@ -41,6 +227,7 @@ export function StudioPanel({
 }) {
   const [draft, setDraft] = useState(settings ?? defaults);
   const changed =
+    draft.restore !== settings?.restore ||
     !settings ||
     draft.source !== settings.source ||
     draft.strength !== settings.strength ||
@@ -49,18 +236,13 @@ export function StudioPanel({
   return (
     <div className="enhancer" aria-label="Studio Enhance" role="region">
       <div className="fx-controls">
-        <select
-          aria-label="Recording type"
-          value={draft.source}
+        <ModeSelect
+          label="Recording type"
+          value={draft}
+          onChange={setDraft}
+          available={available}
           disabled={busy}
-          onChange={(e) =>
-            setDraft({ ...draft, source: e.target.value as Settings["source"] })
-          }
-        >
-          <option value="vocals">Vocals</option>
-          <option value="guitar">Guitar</option>
-          <option value="both">Vocals + guitar</option>
-        </select>
+        />
         <label className="intensity">
           Strength
           <input
@@ -101,9 +283,16 @@ export function StudioPanel({
           onClick={() => apply(draft)}
         >
           <WandSparkles />
-          {settings ? "Update" : "Enhance"}
+          {settings ? "Update" : draft.restore ? "Restore" : "Enhance"}
         </button>
       </div>
+      {pending && (
+        <EnhancementStatus
+          playerId={playerId}
+          ai={!!settings?.restore}
+          cancel={cancel}
+        />
+      )}
       {report && (
         <div className="fx-controls compare">
           <div className="versions">
@@ -142,28 +331,34 @@ export function StudioPanel({
         </div>
       )}
       <div className="fx-hint" role="status">
-        {changed
-          ? (settings ? "Press Update to hear your changes. " : "") +
-            {
-              vocals:
-                "Noise reduction, adaptive EQ, compression and de-essing for solo vocals.",
-              guitar:
-                "Light noise reduction and slower compression to preserve string attacks.",
-              both: "Gentle noise reduction, EQ and compression for voice and guitar together.",
-            }[draft.source]
-          : report &&
-            [
-              report.noiseProfile
-                ? "Noise profile applied"
-                : "No clear room tone. Noise reduction skipped",
-              report.deEssed ? "Sibilance softened" : "",
-              !measurable
-                ? "Loudness unavailable for short or silent audio"
-                : "",
-              "Export uses " + (enhanced ? "Enhanced" : "Original"),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
+        {pending
+          ? "You can play or export the original now. Editing the audio cancels enhancement."
+          : changed
+            ? (settings ? "Press Update to hear your changes. " : "") +
+              (draft.restore
+                ? "AI guides noise reduction on your original voice. Higher strength can also soften breaths and guitar."
+                : {
+                    vocals:
+                      "Noise reduction, adaptive EQ, compression and de-essing for solo vocals.",
+                    guitar:
+                      "Light noise reduction and slower compression to preserve string attacks.",
+                    both: "Gentle noise reduction, EQ and compression for voice and guitar together.",
+                  }[draft.source])
+            : report &&
+              [
+                settings?.restore
+                  ? "AI-guided noise reduction"
+                  : report.noiseProfile
+                    ? "Noise profile applied"
+                    : "No clear room tone. Noise reduction skipped",
+                report.deEssed ? "Sibilance softened" : "",
+                !measurable
+                  ? "Loudness unavailable for short or silent audio"
+                  : "",
+                "Export uses " + (enhanced ? "Enhanced" : "Original"),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
       </div>
     </div>
   );
@@ -330,5 +525,64 @@ export function MicCheck({
         </div>
       </dialog>
     </>
+  );
+}
+
+export function RestorationProgress() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [progress, update] = useState(0),
+    [stopping, stop] = useState(false);
+  useEffect(() => {
+    const modal = dialog.current!;
+    modal.showModal();
+    const timer = setInterval(() => {
+      void invoke<number>("restoration_progress", { cancel: false }).then(
+        update,
+      );
+    }, 250);
+    return () => {
+      clearInterval(timer);
+      modal.close();
+    };
+  }, []);
+  function cancel() {
+    stop(true);
+    void invoke("restoration_progress", { cancel: true }).catch(() =>
+      stop(false),
+    );
+  }
+  return (
+    <dialog
+      className="check-dialog ai-progress"
+      aria-label="AI vocal restoration"
+      ref={dialog}
+      onCancel={(e) => {
+        e.preventDefault();
+        cancel();
+      }}
+    >
+      <div className="row">
+        <WandSparkles />
+        Restoring solo vocals
+        <div className="fill" />
+        <code>{progress ? progress + "%" : "On device"}</code>
+      </div>
+      <progress max={100} value={progress || undefined} />
+      <p role="status">
+        {stopping
+          ? "Stopping after the current section…"
+          : progress === 0
+            ? "Preparing the model and first section. The first run can take a little longer."
+            : progress >= 98
+              ? "Checking loudness and peaks…"
+              : "Processing overlapping sections on this Mac."}
+      </p>
+      <div className="row">
+        <div className="fill" />
+        <button className="discard-cancel" disabled={stopping} onClick={cancel}>
+          Cancel
+        </button>
+      </div>
+    </dialog>
   );
 }
