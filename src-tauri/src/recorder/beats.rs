@@ -14,9 +14,9 @@ use std::{
 };
 
 const DRUMS: &std::ffi::CStr = c"com.sedit.desktop.drums-v1";
-const MAX_REGIONS: usize = 256;
+const MAX_ENTRIES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Pattern {
     // Each bit selects one sixteenth note, starting at the least significant bit.
@@ -27,7 +27,7 @@ pub enum Pattern {
     Dance,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Groove {
     bpm: u32,
     pattern: Pattern,
@@ -43,6 +43,9 @@ struct Region {
     start: u32,
     end: u32,
     groove: Groove,
+    // Absolute sixteenth numbers within this run, independent of device rate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<(u32, Groove)>,
 }
 
 // Precompute a short kick, snare, hat, clap and tom away from the audio thread.
@@ -94,21 +97,14 @@ impl Kit {
         }
     }
 
-    fn sample(&self, groove: Groove, frame: u64) -> f32 {
-        // Compute phase from the absolute sample index to avoid rounding drift.
-        let speed = groove.bpm as u64 * 4;
-        let unit = self.rate * 60;
-        let phase = frame * speed;
-        let step = phase / unit;
-        let age = phase % unit;
+    fn sample(&self, hits: &[Hit], frame: u64) -> f32 {
         let mut sum = 0.;
-        // At 200 BPM, a 300 ms tail can overlap three later sixteenths.
-        for back in 0..=step.min(3) {
-            let Some(hit) = self.hits.get(((age + back * unit) / speed) as usize) else {
+        for event in hits.iter().rev().take(4) {
+            let Some(hit) = self.hits.get((frame - event.frame) as usize) else {
                 break;
             };
-            let slot = (step - back) % 16;
-            match groove.pattern {
+            let slot = event.slot;
+            match event.pattern {
                 Pattern::Steps(rows) => {
                     for (&mask, &sample) in rows.iter().zip(hit) {
                         if mask & (1 << slot) != 0 {
@@ -139,8 +135,74 @@ impl Kit {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Hit {
+    frame: u64,
+    slot: u32,
+    pattern: Pattern,
+}
+
+// Both the monitor and offline renderer advance this same sixteenth clock.
+// Carry the fractional frame across ticks to avoid drift at non-integer tempos.
+#[derive(Default)]
+struct Clock {
+    step: u32,
+    next: u64,
+    remainder: u64,
+    bpm: u32,
+}
+impl Clock {
+    fn tick(&mut self, groove: Groove, rate: u64) -> Hit {
+        let hit = Hit {
+            frame: self.next,
+            slot: self.step % 16,
+            pattern: groove.pattern,
+        };
+        if self.bpm != groove.bpm {
+            self.remainder = 0;
+            self.bpm = groove.bpm;
+        }
+        let bpm = self.bpm as u64;
+        let duration = 15 * rate - self.remainder;
+        let frames = duration.div_ceil(bpm);
+        self.remainder = frames * bpm - duration;
+        self.next += frames;
+        self.step += 1;
+        hit
+    }
+}
+
+struct Part {
+    start: u32,
+    end: u32,
+    hits: Vec<Hit>,
+}
+impl Part {
+    fn new(region: Region, rate: u32) -> Self {
+        let mut clock = Clock::default();
+        let mut hits = Vec::new();
+        let mut edits = region.edits.into_iter().peekable();
+        let mut groove = region.groove;
+        while clock.next < (region.end - region.start) as u64 {
+            if edits.peek().is_some_and(|(step, _)| *step == clock.step) {
+                groove = edits.next().unwrap().1;
+            }
+            hits.push(clock.tick(groove, rate as u64));
+        }
+        Self {
+            start: region.start,
+            end: region.end,
+            hits,
+        }
+    }
+    fn sample(&self, kit: &Kit, frame: u64) -> f32 {
+        let n = self.hits.partition_point(|hit| hit.frame <= frame);
+        kit.sample(&self.hits[..n], frame)
+    }
+}
+
 pub struct Track {
-    regions: Vec<Region>,
+    regions: Vec<Part>,
     offset: u32,
     kit: Kit,
 }
@@ -153,11 +215,16 @@ impl Track {
         let mut regions: Vec<Region> = serde_json::from_slice(&data).ok()?;
         let offset = (start * rate as f64).round() as u32;
         let mut last = 0;
-        if regions.len() > MAX_REGIONS {
+        if regions.iter().map(|r| 1 + r.edits.len()).sum::<usize>() > MAX_ENTRIES {
             return None;
         }
         for r in &regions {
             if !r.groove.valid() || r.start < last || r.start >= r.end || r.end > 32_000_000 {
+                return None;
+            }
+            if r.edits.iter().any(|(_, g)| !g.valid())
+                || r.edits.windows(2).any(|w| w[0].0 >= w[1].0)
+            {
                 return None;
             }
             last = r.end;
@@ -167,7 +234,7 @@ impl Track {
             return None;
         }
         Some(Self {
-            regions,
+            regions: regions.into_iter().map(|r| Part::new(r, rate)).collect(),
             offset,
             kit: Kit::new(rate),
         })
@@ -183,7 +250,7 @@ impl Track {
             return 0.;
         }
         let fade = ((r.end - frame) as f32 * 200. / self.kit.rate as f32).min(1.);
-        self.kit.sample(r.groove, (frame - r.start) as u64) * fade
+        r.sample(&self.kit, (frame - r.start) as u64) * fade
     }
 }
 
@@ -197,11 +264,17 @@ pub fn mix(dry: f32, drums: f32) -> f32 {
     x.signum() * (1. - 0.1 / (1. + 10. * (x.abs() - 0.9)))
 }
 
+enum Command {
+    Set(Option<Groove>),
+    Edit(Groove),
+}
+
 #[derive(Default)]
 pub struct Live {
-    commands: Mutex<Option<mpsc::Sender<Option<Groove>>>>,
+    commands: Mutex<Option<mpsc::Sender<Command>>>,
     pub received: AtomicU32,
-    // 0 stopped, 1–16 sixteenths, 17 starting, -1 output error, -2 region limit.
+    // 0 stopped, 1–16 sixteenths, 17 starting, 18 playing at the edit limit,
+    // -1 output error, -2 no room for another region.
     pub beat: AtomicI32,
     pub(super) volume: AtomicU32,
 }
@@ -212,6 +285,7 @@ pub fn monitor_beats(
     groove: Option<Groove>,
     volume: u32,
     change: bool,
+    edit: Option<bool>,
 ) -> Result<()> {
     if volume > 100 || groove.is_some_and(|g| !g.valid()) {
         return Err("Check drum tempo and level.".into());
@@ -222,7 +296,12 @@ pub fn monitor_beats(
         .ok_or("Start recording before starting the drums.")?;
     mic.beats.volume.store(volume, SeqCst);
     if change {
-        tx.send(groove)
+        let command = if edit.unwrap_or(false) {
+            Command::Edit(groove.ok_or("Choose a pattern to edit.")?)
+        } else {
+            Command::Set(groove)
+        };
+        tx.send(command)
             .map_err(|_| "Recording has ended.".to_string())?;
     }
     Ok(())
@@ -232,7 +311,7 @@ pub fn monitor_beats(
 // The worker exits when Tauri drops the last command sender.
 pub struct Preview {
     clock: Mic,
-    tx: mpsc::Sender<Option<Groove>>,
+    tx: mpsc::Sender<Command>,
 }
 impl Default for Preview {
     fn default() -> Self {
@@ -255,7 +334,7 @@ pub fn preview_beats(
     preview.clock.beats.volume.store(volume, SeqCst);
     preview
         .tx
-        .send(groove)
+        .send(Command::Set(groove))
         .map_err(|_| "Could not preview drums.".to_string())
 }
 #[tauri::command]
@@ -266,17 +345,50 @@ pub fn preview_step(preview: tauri::State<Preview>) -> i32 {
 struct Voice {
     kit: Kit,
     groove: Groove,
+    pending: Option<Groove>,
+    clock: Clock,
+    hits: Vec<Hit>,
+    applied: Option<rtrb::Producer<(u32, Groove)>>,
     frame: u64,
     gain: f32,
 }
 
 impl Voice {
-    fn update(&mut self, next: Groove) {
-        // Keep the current musical position when adjusting tempo during preview.
-        self.frame = (self.frame * self.groove.bpm as u64).div_ceil(next.bpm as u64);
-        self.groove = next;
+    fn new(kit: Kit, groove: Groove, applied: Option<rtrb::Producer<(u32, Groove)>>) -> Self {
+        Self {
+            kit,
+            groove,
+            pending: None,
+            clock: Clock::default(),
+            hits: Vec::with_capacity(4),
+            applied,
+            frame: 0,
+            gain: 0.,
+        }
     }
-
+    fn update(&mut self, next: Groove) {
+        // Several clicks before a tick become one change, including undoing a hit.
+        self.pending = (next != self.groove).then_some(next);
+    }
+    fn tick(&mut self) {
+        // The first entry describes step zero. A full take keeps playing its
+        // last saved pattern. Never play a change we can't also save.
+        if self.clock.step == 0 || self.pending.is_some() {
+            let next = self.pending.take().unwrap_or(self.groove);
+            if self
+                .applied
+                .as_mut()
+                .is_none_or(|log| log.push((self.clock.step, next)).is_ok())
+            {
+                self.groove = next;
+            }
+        }
+        // A hit lasts at most 300 ms, or four sixteenths at 200 BPM.
+        if self.hits.len() == 4 {
+            self.hits.remove(0);
+        }
+        self.hits.push(self.clock.tick(self.groove, self.kit.rate));
+    }
     fn render(&mut self, state: &Mic, start: &AtomicU32, channels: usize, out: &mut [f32]) {
         out.fill(0.);
         if state.paused.load(SeqCst) || state.stop.load(SeqCst) || state.failed.load(SeqCst) {
@@ -287,13 +399,18 @@ impl Voice {
         }
         let target = state.beats.volume.load(SeqCst) as f32 / 100.;
         let slew = 200. / self.kit.rate as f32;
-        state.beats.beat.store(
-            1 + ((self.frame * self.groove.bpm as u64 / (15 * self.kit.rate)) % 16) as i32,
-            SeqCst,
-        );
         for samples in out.chunks_exact_mut(channels) {
+            if self.frame == self.clock.next {
+                self.tick();
+                let step = if self.applied.as_ref().is_some_and(|log| log.is_full()) {
+                    18
+                } else {
+                    1 + ((self.clock.step - 1) % 16) as i32
+                };
+                state.beats.beat.store(step, SeqCst);
+            }
             self.gain += (target - self.gain).clamp(-slew, slew);
-            samples[..channels.min(2)].fill(self.kit.sample(self.groove, self.frame) * self.gain);
+            samples[..channels.min(2)].fill(self.kit.sample(&self.hits, self.frame) * self.gain);
             self.frame += 1;
         }
     }
@@ -302,13 +419,13 @@ impl Voice {
 struct Output {
     stream: cpal::Stream,
     edits: rtrb::Producer<Groove>,
-    groove: Groove,
+    applied: rtrb::Consumer<(u32, Groove)>,
     first: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
 }
 
 impl Output {
-    fn open(mic: &Mic, groove: Groove) -> Option<Self> {
+    fn open(mic: &Mic, groove: Groove, remaining: Option<usize>) -> Option<Self> {
         let device = cpal::default_host().default_output_device()?;
         let config = device.default_output_config().ok()?;
         let rate = config.sample_rate().0;
@@ -325,13 +442,9 @@ impl Output {
         let start = first.clone();
         let error = failed.clone();
         let state = mic.clone();
-        let mut voice = Voice {
-            kit,
-            groove,
-            frame: 0,
-            gain: 0.,
-        };
-        let (edits, mut changes) = rtrb::RingBuffer::new(128);
+        let (log, applied) = rtrb::RingBuffer::new(remaining.unwrap_or(1));
+        let mut voice = Voice::new(kit, groove, remaining.map(|_| log));
+        let (edits, mut changes) = rtrb::RingBuffer::new(MAX_ENTRIES);
         let stream = device
             .build_output_stream(
                 &config.into(),
@@ -348,29 +461,34 @@ impl Output {
         stream.play().ok()?;
         Some(Self {
             stream,
+            applied,
             edits,
-            groove,
             first,
             failed,
         })
     }
 
-    fn finish(self, mic: &Mic, regions: &mut Vec<Region>) {
+    fn finish(mut self, mic: &Mic, regions: &mut Vec<Region>) {
         let end = mic.beats.received.load(SeqCst).min(32_000_000);
         drop(self.stream);
         let start = self.first.load(SeqCst);
-        if start < end {
+        if let Some((_, groove)) = self.applied.pop().ok().filter(|_| start < end) {
+            let mut edits = Vec::new();
+            while let Ok(edit) = self.applied.pop() {
+                edits.push(edit);
+            }
             regions.push(Region {
+                edits,
                 start,
                 end,
-                groove: self.groove,
+                groove,
             });
         }
         mic.beats.beat.store(0, SeqCst);
     }
 }
 
-fn monitor(mic: &Mic, rx: mpsc::Receiver<Option<Groove>>, preview: bool) -> Vec<Region> {
+fn monitor(mic: &Mic, rx: mpsc::Receiver<Command>, preview: bool) -> Vec<Region> {
     let mut regions = Vec::new();
     let mut output: Option<Output> = None;
     loop {
@@ -383,13 +501,18 @@ fn monitor(mic: &Mic, rx: mpsc::Receiver<Option<Groove>>, preview: bool) -> Vec<
         if !failure && matches!(request, Err(mpsc::RecvTimeoutError::Timeout)) {
             continue;
         }
-        if preview && !failure {
-            if let (Some(out), Ok(Some(next))) = (&mut output, &request) {
-                // Preview edits can cross the audio callback boundary without
-                // rebuilding the device or creating any recorded regions.
-                if out.edits.push(*next).is_ok() {
-                    continue;
-                }
+        // An edit racing a stop must never start a new stream. A Set while
+        // resuming a paused take still starts the chosen replacement on step 1.
+        if !failure {
+            let edit = match &request {
+                Ok(Command::Edit(next)) => Some(*next),
+                Ok(Command::Set(Some(next))) if preview && output.is_some() => Some(*next),
+                _ => None,
+            };
+            if let Some(next) = edit {
+                let Some(out) = output.as_mut() else { continue };
+                let _ = out.edits.push(next);
+                continue;
             }
         }
         if let Some(out) = output.take() {
@@ -400,14 +523,15 @@ fn monitor(mic: &Mic, rx: mpsc::Receiver<Option<Groove>>, preview: bool) -> Vec<
         if matches!(request, Err(mpsc::RecvTimeoutError::Disconnected)) {
             break;
         }
-        if let Ok(Some(groove)) = request {
-            if regions.len() >= MAX_REGIONS {
+        if let Ok(Command::Set(Some(groove))) = request {
+            let used: usize = regions.iter().map(|r| 1 + r.edits.len()).sum();
+            if used >= MAX_ENTRIES {
                 mic.beats.beat.store(-2, SeqCst);
                 continue;
             }
             if !mic.stop.load(SeqCst) {
                 mic.beats.beat.store(17, SeqCst);
-                output = Output::open(mic, groove);
+                output = Output::open(mic, groove, (!preview).then_some(MAX_ENTRIES - used));
             }
             if output.is_none() {
                 mic.beats.beat.store(-1, SeqCst);
@@ -436,7 +560,7 @@ pub fn during_take(
     let (result, regions) = thread::scope(|scope| {
         let worker = scope.spawn(move || monitor(mic, rx, false));
         if let Some(groove) = initial {
-            let _ = tx.send(Some(groove));
+            let _ = tx.send(Command::Set(Some(groove)));
         }
         *mic.beats.commands.lock().unwrap() = Some(tx);
         let disconnect = Disconnect(&mic.beats);
@@ -463,6 +587,18 @@ mod tests {
         pattern: Pattern::Pop,
     };
 
+    fn part(groove: Groove, rate: u32, end: u32) -> Part {
+        Part::new(
+            Region {
+                start: 0,
+                end,
+                groove,
+                edits: vec![],
+            },
+            rate,
+        )
+    }
+
     #[test]
     fn custom_hits_have_distinct_voices_and_exact_sixteenth_positions() {
         let kit = Kit::new(16000);
@@ -475,14 +611,15 @@ mod tests {
                 bpm: 120,
                 pattern: Pattern::Steps(rows),
             };
-            assert!((0..22000).all(|i| kit.sample(beat, i) == 0.));
-            let hit: Vec<_> = (22000..22500).map(|i| kit.sample(beat, i)).collect();
+            let part = part(beat, 16000, 55000);
+            assert!((0..22000).all(|i| part.sample(&kit, i) == 0.));
+            let hit: Vec<_> = (22000..22500).map(|i| part.sample(&kit, i)).collect();
             assert!(hit.iter().any(|x| x.abs() > 0.08));
             for prior in &prints {
                 assert_ne!(prior, &hit);
             }
             prints.push(hit);
-            assert_eq!(kit.sample(beat, 22017), kit.sample(beat, 54017));
+            assert_eq!(part.sample(&kit, 22017), part.sample(&kit, 54017));
         }
     }
 
@@ -493,12 +630,7 @@ mod tests {
         mic.beats.received.store(1234, SeqCst);
         let preview = Preview::default();
         preview.clock.beats.volume.store(50, SeqCst);
-        let mut voice = Voice {
-            kit: Kit::new(48000),
-            groove: POP,
-            frame: 0,
-            gain: 0.,
-        };
+        let mut voice = Voice::new(Kit::new(48000), POP, None);
         let start = AtomicU32::new(u32::MAX);
         let mut buf = [0.; 512];
         voice.render(&preview.clock, &start, 1, &mut buf);
@@ -507,14 +639,94 @@ mod tests {
             bpm: 60,
             pattern: Pattern::Steps([0; 5]),
         });
-        assert_eq!(voice.frame, 1024);
+        assert_eq!(voice.frame, 512);
         voice.render(&preview.clock, &start, 1, &mut buf);
+        assert_eq!(voice.frame, 1024);
+        assert!(buf.iter().any(|x| x.abs() > 0.01));
+        voice.render(&preview.clock, &start, 1, &mut [0.; 14400]);
+        voice.render(&preview.clock, &start, 1, &mut buf);
+        assert_eq!(voice.groove.bpm, 60);
         assert_eq!(buf, [0.; 512]);
         assert!(mic.paused.load(SeqCst));
         assert_eq!(mic.beats.received.load(SeqCst), 1234);
         assert_eq!(mic.beats.beat.load(SeqCst), 0);
         assert!(!preview.clock.active.load(SeqCst));
         assert!(preview.clock.result.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn live_edits_keep_phase_tails_and_match_saved_playback() {
+        let mic = Mic::default();
+        mic.beats.volume.store(100, SeqCst);
+        let (tx, mut rx) = rtrb::RingBuffer::new(256);
+        let mut voice = Voice::new(Kit::new(48000), POP, Some(tx));
+        voice.gain = 1.;
+        let first = AtomicU32::new(u32::MAX);
+        let mut out = vec![0.; 48000];
+        let silent = Groove {
+            bpm: 120,
+            pattern: Pattern::Steps([0; 5]),
+        };
+        let slow = Groove {
+            bpm: 60,
+            pattern: Pattern::Steps([0, 0, 0, 4, 8]),
+        };
+        voice.render(&mic, &first, 1, &mut out[..3000]);
+        voice.update(slow);
+        voice.update(silent);
+        voice.render(&mic, &first, 1, &mut out[3000..8000]);
+        assert_eq!(voice.clock.step, 2);
+        assert_eq!(out[6500], part(POP, 48000, 8000).sample(&voice.kit, 6500));
+        voice.update(slow);
+        voice.render(&mic, &first, 1, &mut out[8000..]);
+        assert_eq!(rx.pop().unwrap(), (0, POP));
+        let edits = vec![rx.pop().unwrap(), rx.pop().unwrap()];
+        assert!(rx.pop().is_err());
+        assert_eq!(edits, vec![(1, silent), (2, slow)]);
+        let region = Region {
+            start: 0,
+            end: 48000,
+            groove: POP,
+            edits,
+        };
+        let bytes = serde_json::to_vec(&region).unwrap();
+        let saved = Part::new(serde_json::from_slice(&bytes).unwrap(), 48000);
+        for (i, sample) in out.iter().enumerate() {
+            assert_eq!(*sample, saved.sample(&voice.kit, i as u64));
+        }
+        let at_mic_rate = Part::new(
+            Region {
+                end: 16000,
+                ..region
+            },
+            16000,
+        );
+        assert_eq!(
+            at_mic_rate.hits.iter().map(|h| h.frame).collect::<Vec<_>>(),
+            [0, 2000, 4000, 8000, 12000]
+        );
+        assert!(out[12000..13000].iter().any(|s| s.abs() > 0.1));
+        assert!(out[24000..25000].iter().any(|s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn full_edit_log_keeps_playing_the_last_saved_pattern() {
+        let mic = Mic::default();
+        mic.beats.volume.store(100, SeqCst);
+        let (tx, mut rx) = rtrb::RingBuffer::new(1);
+        let mut voice = Voice::new(Kit::new(16000), POP, Some(tx));
+        let first = AtomicU32::new(u32::MAX);
+        voice.render(&mic, &first, 1, &mut [0.; 500]);
+        assert_eq!(mic.beats.beat.load(SeqCst), 18);
+        voice.update(Groove {
+            bpm: 200,
+            pattern: Pattern::Steps([0; 5]),
+        });
+        let mut out = [0.; 4500];
+        voice.render(&mic, &first, 1, &mut out);
+        assert_eq!(voice.groove, POP);
+        assert_eq!(rx.pop().unwrap(), (0, POP));
+        assert!(out[3500..].iter().any(|v| v.abs() > 0.01));
     }
 
     #[test]
@@ -526,6 +738,7 @@ mod tests {
             Pattern::Steps([0, 256, 1, 32, 8])
         ));
         let largest = Region {
+            edits: vec![],
             start: 31000000,
             end: 32000000,
             groove: Groove {
@@ -533,18 +746,13 @@ mod tests {
                 pattern: Pattern::Steps([65535; 5]),
             },
         };
-        assert!((serde_json::to_vec(&largest).unwrap().len() + 1) * MAX_REGIONS + 1 <= 32768);
+        assert!((serde_json::to_vec(&largest).unwrap().len() + 1) * MAX_ENTRIES + 1 <= 32768);
     }
 
     #[test]
     fn monitoring_starts_at_the_mic_clock_and_freezes_during_pause() {
         let mic = Mic::default();
-        let mut voice = Voice {
-            kit: Kit::new(48000),
-            groove: POP,
-            frame: 0,
-            gain: 0.,
-        };
+        let mut voice = Voice::new(Kit::new(48000), POP, None);
         let first = AtomicU32::new(u32::MAX);
         let mut out = [0.; 1024];
         mic.beats.received.store(16000, SeqCst);
@@ -560,7 +768,7 @@ mod tests {
         assert_eq!(out, [0.; 1024]);
         mic.paused.store(false, SeqCst);
         voice.render(&mic, &first, 2, &mut out);
-        assert_eq!(out[0], voice.kit.sample(POP, 512) * 0.5);
+        assert_eq!(out[0], part(POP, 48000, 600).sample(&voice.kit, 512) * 0.5);
         mic.stop.store(true, SeqCst);
         voice.render(&mic, &first, 2, &mut out);
         assert_eq!(out, [0.; 1024]);
@@ -579,11 +787,12 @@ mod tests {
                 let groove = Groove { pattern, bpm: 137 };
                 // 137 bars at 137 BPM are exactly four minutes. Compare two
                 // running passages so both have the preceding hi-hat tail.
+                let part = part(groove, rate, rate * 242);
                 let first = rate as u64;
                 for i in first..first + rate as u64 {
                     assert_eq!(
-                        kit.sample(groove, i),
-                        kit.sample(groove, i + 240 * rate as u64)
+                        part.sample(&kit, i),
+                        part.sample(&kit, i + 240 * rate as u64)
                     );
                 }
             }
@@ -609,11 +818,19 @@ mod tests {
         let original = std::fs::read(&raw).unwrap();
         let regions = vec![
             Region {
+                edits: vec![(
+                    1,
+                    Groove {
+                        bpm: 80,
+                        pattern: Pattern::Steps([2, 0, 4, 0, 0]),
+                    },
+                )],
                 start: 8000,
                 end: 16000,
                 groove: POP,
             },
             Region {
+                edits: vec![],
                 start: 24200,
                 end: 31000,
                 groove: Groove {

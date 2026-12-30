@@ -116,7 +116,10 @@ function grooveOf(b: Beat) {
   return { bpm: b.bpm, pattern: { steps: b.rows } };
 }
 
-export function useBeatEditor(warn: (message: string) => void) {
+export function useBeatEditor(
+  warn: (message: string) => void,
+  recording: boolean,
+) {
   const [bank, setBank] = useState(readBeats);
   const { beats, index } = bank;
   const current = beats[index];
@@ -176,6 +179,10 @@ export function useBeatEditor(warn: (message: string) => void) {
       beats: beats.map((b, i) => (i === next ? beat : b)),
     });
     if (preview) void audition(beat);
+    // The monitor ignores edits when stopped, even if the last meter reading
+    // still showed a playing step. Only Start beat can open a new stream.
+    else if (recording)
+      void live(beat, volume, "edit").catch((e) => warn(String(e)));
   }
   function tempo(text: string) {
     if (validTempo(Number(text)))
@@ -190,17 +197,22 @@ export function useBeatEditor(warn: (message: string) => void) {
       ),
     });
   }
-  function live(next: Beat | null, level = volume, change = true) {
+  function live(
+    next: Beat | null,
+    level = volume,
+    action: "set" | "edit" | "volume" = "set",
+  ) {
     return invoke("monitor_beats", {
       groove: next ? grooveOf(next) : null,
       volume: level,
-      change,
+      change: action !== "volume",
+      edit: action === "edit",
     });
   }
   function level(v: number, active: boolean) {
     setVolume(v);
     if (preview) void audition(current, v);
-    if (active) void live(null, v, false).catch((e) => warn(String(e)));
+    if (active) void live(null, v, "volume").catch((e) => warn(String(e)));
   }
   async function stopPreview() {
     if (preview) await audition(null);
@@ -215,7 +227,7 @@ export function useBeatEditor(warn: (message: string) => void) {
     await stopPreview();
     const next = armed && playable ? current : null;
     if (next !== frozen.current) await live(next);
-    else if (next) await live(null, volume, false);
+    else if (next) await live(null, volume, "volume");
     expand(false);
   }
   function reset() {
@@ -272,7 +284,7 @@ export function LiveDrums({
   const previewMode = !recording || paused;
   const step = previewMode ? e.step : beat;
   const playing = previewMode ? e.preview : beat > 0;
-  const locked = finishing || (!previewMode && playing);
+  const locked = finishing || (recording && !ready) || step === 18;
   const open = e.expanded;
   return (
     <div
@@ -394,19 +406,21 @@ export function LiveDrums({
         <span className="drum-help" role="status">
           {!e.valid
             ? "Choose 50–200 BPM."
-            : step === -2
-              ? "Drum section limit reached."
-              : step < 0
-                ? "Check the sound output and try again."
-                : step === 17
-                  ? "Starting drums…"
-                  : !e.playable
-                    ? "Select steps to add hits."
-                    : locked
-                      ? "Stop the beat or pause to edit."
-                      : open
-                        ? "Click steps to add or remove hits."
-                        : "Open the beat editor to customize."}
+            : step === 18
+              ? "Change limit reached. The current beat will keep playing."
+              : step === -2
+                ? "Drum section limit reached."
+                : step < 0
+                  ? "Check the sound output and try again."
+                  : step === 17
+                    ? "Starting drums…"
+                    : !e.playable
+                      ? "Select steps to add hits."
+                      : playing && open
+                        ? "Edit as you play. Changes start on the next step."
+                        : open
+                          ? "Click steps to add or remove hits."
+                          : "Open the beat editor to customize."}
         </span>
         {previewMode && (
           <label>

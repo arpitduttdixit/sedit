@@ -205,7 +205,7 @@ function App() {
   const settings = typeof effect === "object" ? effect : undefined;
   const clean = effect === true;
   const enhancement = useRecordingEnhancement();
-  const drums = useBeatEditor(warn);
+  const drums = useBeatEditor(warn, recording && !paused && micReady);
   // record() waits until capture ends. Use the choice at Stop, even after a mid-take change.
   const enhanceOnSave = useRef<Settings | null>(null);
   const capturing = useRef(false);

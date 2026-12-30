@@ -12,11 +12,11 @@ Offline macOS recording and editing for voice and guitar.
 
 1. Connect headphones and select them as the Mac sound output. Wired headphones help keep the timing tight. Speakers can leak drum sounds into the microphone.
 2. Open **Beat editor** from Home. Use **Preview beat** to listen without starting a recording. Each of the four slots remembers its own tempo (50–200 BPM) and pattern on this Mac. The fourth starts empty. Click any square to add or remove a kick, snare, hi-hat, clap or tom. Each group of four squares spans one beat. Try editing while the preview plays.
-3. Check **Play when recording** to start your beat once the mic is ready, or use **Start beat** during a take. **Pause** freezes the take and opens the editor. Preview freely without adding audio to the take. Check **Play on resume** to continue with drums. An unchanged beat resumes where it paused, and a new pattern starts on its first step. Stop the beat or pause to change your pattern while recording.
+3. Check **Play when recording** to start your beat once the mic is ready, or use **Start beat** during a take. **Pause** freezes the take and opens the editor. Preview freely without adding audio to the take. Check **Play on resume** to continue with drums. An unchanged beat resumes where it paused, and a new pattern starts on its first step. During recording, open the beat editor to add or remove hits, change BPM or switch patterns while the beat plays. Changes take effect on the next sixteenth note, keeping your place in the bar. Clearing the grid makes the drums silent until you add a hit. Earlier parts of the take keep the pattern you played.
 4. For a take with drums, use **Drums on/off** above the waveform to compare, and adjust the drum mix level separately from the recording monitor. Trimming the audio keeps the drum part aligned with the remaining section.
 5. **Export WAV** offers **With drums** at the displayed drum level or **Without drums**, independently of the playback switch. The original WAV contains only the mic signal. Takes with no recorded drum part use the ordinary export flow.
 
-SEDIT keeps drum timing in Mac file metadata. It stays with the original when you rename a take. Copying through a service that strips extended attributes can remove the drum part. Export a mixed WAV to share the result.
+Each take can store up to 256 drum starts and pattern or tempo changes combined. At the limit, the current beat keeps playing until you stop it. SEDIT keeps drum timing in Mac file metadata. It stays with the original when you rename a take. Copying through a service that strips extended attributes can remove the drum part. Export a mixed WAV to share the result.
 
 ## Rename a recording
 
