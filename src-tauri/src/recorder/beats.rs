@@ -15,12 +15,14 @@ use std::{
 
 const DRUMS: &std::ffi::CStr = c"com.sedit.desktop.drums-v1";
 const MAX_ENTRIES: usize = 256;
+const MAX_TRACK_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Pattern {
     // Each bit selects one sixteenth note, starting at the least significant bit.
     Steps([u16; 5]),
+    Bars([[u16; 5]; 4]),
     // Earlier takes store one of these three names. Keep their original sound.
     Pop,
     Rock,
@@ -156,7 +158,11 @@ impl Clock {
         let hit = Hit {
             frame: self.next,
             slot: self.step % 16,
-            pattern: groove.pattern,
+            // Resolve a single bar at the onset so tails keep their original kit hits.
+            pattern: match groove.pattern {
+                Pattern::Bars(bars) => Pattern::Steps(bars[(self.step / 16 % 4) as usize]),
+                pattern => pattern,
+            },
         };
         if self.bpm != groove.bpm {
             self.remainder = 0;
@@ -211,7 +217,7 @@ impl Track {
         if !(8000..=384000).contains(&rate) {
             return None;
         }
-        let data = super::names::read_attribute(file, DRUMS, 32_768)?;
+        let data = super::names::read_attribute(file, DRUMS, MAX_TRACK_BYTES)?;
         let mut regions: Vec<Region> = serde_json::from_slice(&data).ok()?;
         let offset = (start * rate as f64).round() as u32;
         let mut last = 0;
@@ -405,7 +411,15 @@ impl Voice {
                 let step = if self.applied.as_ref().is_some_and(|log| log.is_full()) {
                     18
                 } else {
-                    1 + ((self.clock.step - 1) % 16) as i32
+                    // One atomic reading keeps the bar and sixteenth in sync.
+                    // Leave single-bar positions and special status codes unchanged.
+                    let index = self.clock.step - 1;
+                    let bar = if matches!(self.groove.pattern, Pattern::Bars(_)) {
+                        index / 16 % 4
+                    } else {
+                        0
+                    };
+                    ((bar << 8) | (index % 16 + 1)) as i32
                 };
                 state.beats.beat.store(step, SeqCst);
             }
@@ -730,6 +744,45 @@ mod tests {
     }
 
     #[test]
+    fn four_bar_loop_keeps_its_position_through_pause_and_replay() {
+        let groove = Groove {
+            bpm: 124,
+            pattern: Pattern::Bars([[1, 0, 0, 0, 0], [0; 5], [65, 0, 0, 0, 0], [0; 5]]),
+        };
+        let encoded = serde_json::to_string(&groove).unwrap();
+        let decoded: Groove = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, groove);
+        let rate = 16000;
+        let start = |step: u32| (step * 15 * rate).div_ceil(124);
+        let saved = part(decoded, rate, start(65));
+        let mic = Mic::default();
+        mic.beats.volume.store(100, SeqCst);
+        let mut voice = Voice::new(Kit::new(rate), groove, None);
+        voice.gain = 1.;
+        let first = AtomicU32::new(u32::MAX);
+        let mut out = vec![0.; start(65) as usize];
+        let mid = start(33) as usize;
+        voice.render(&mic, &first, 1, &mut out[..mid]);
+        assert_eq!(mic.beats.beat.load(SeqCst), (2 << 8) | 1);
+        mic.paused.store(true, SeqCst);
+        voice.render(&mic, &first, 1, &mut [0.; 512]);
+        assert_eq!(voice.frame, mid as u64);
+        mic.paused.store(false, SeqCst);
+        voice.render(&mic, &first, 1, &mut out[mid..]);
+        for (i, &sample) in out.iter().enumerate() {
+            assert_eq!(sample, saved.sample(&voice.kit, i as u64));
+        }
+        for step in [0, 32, 38, 64] {
+            let i = start(step) as usize;
+            assert!(out[i..i + 500].iter().any(|s| s.abs() > 0.1));
+        }
+        for step in [6, 16, 48] {
+            let i = start(step) as usize;
+            assert!(out[i..i + 500].iter().all(|&s| s == 0.));
+        }
+    }
+
+    #[test]
     fn old_and_custom_beats_can_share_a_take() {
         let regions:Vec<Region>=serde_json::from_str(r#"[{"start":0,"end":4000,"groove":{"pattern":"rock","bpm":98}},{"start":4000,"end":8000,"groove":{"pattern":{"steps":[0,256,1,32,8]},"bpm":132}}]"#).unwrap();
         assert!(matches!(regions[0].groove.pattern, Pattern::Rock));
@@ -743,10 +796,12 @@ mod tests {
             end: 32000000,
             groove: Groove {
                 bpm: 200,
-                pattern: Pattern::Steps([65535; 5]),
+                pattern: Pattern::Bars([[65535; 5]; 4]),
             },
         };
-        assert!((serde_json::to_vec(&largest).unwrap().len() + 1) * MAX_ENTRIES + 1 <= 32768);
+        assert!(
+            (serde_json::to_vec(&largest).unwrap().len() + 1) * MAX_ENTRIES + 1 <= MAX_TRACK_BYTES
+        );
     }
 
     #[test]

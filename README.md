@@ -8,6 +8,16 @@ Offline macOS recording and editing for voice and guitar.
 4. Click the waveform and choose **Set start here** or **Set end here** to keep the desired section. Choose **Studio Enhance** for adaptive processing, or **Clean up** for a simple rumble filter and quieter gaps. Switching effects replaces the previous effect and keeps the trim.
 5. **Export WAV** creates a separate file from the selected version. Choose an unused name. Master volume, mute and loop affect monitoring only. Resume session restores edits during this run. Export before quitting to keep edits. Reset edits reloads the original.
 
+## Beat library
+
+Open **Beat editor → Beat library**. Pick **Built-in**, **My beats** or **Favorites**, then search by name. Press the play icon to preview a pattern before recording or while paused. **Use** loads a working copy beside your four original slots. During recording, **Use** switches a running beat on the next step. When drums are stopped, press **Start beat** to hear your choice.
+
+Choose **Save beat** to name a pattern after a song and keep its 16 steps, BPM and drum monitor volume on this Mac. A dot marks changes to a library copy. **Save** updates a personal beat, **Save as…** keeps a variation, and **Restore pattern** reloads the saved version. You can star, rename or delete entries in **My beats**. Previously recorded drum parts keep their own patterns.
+
+The **Sweater Weather** preset loops the first four bars of the supplied chart at 124 BPM. Choose a bar number to edit that bar or **Follow** to display the bar currently playing. Saving a variation keeps all four bars together.
+
+Try **Indie Dusk** for an original 94 BPM groove, or **Bare Pulse** for a simple kick to practice with.
+
 ## Play along with drums
 
 1. Connect headphones and select them as the Mac sound output. Wired headphones help keep the timing tight. Speakers can leak drum sounds into the microphone.
@@ -52,6 +62,7 @@ Use Rust stable, Xcode command line tools and Node 22.12+ with npm. Run npm ci, 
 
 ```sh
 npm run check
+node --experimental-strip-types --test tests/beats.mjs
 cargo test --release
 sh tests/formats.sh
 npm run tauri build -- --bundles app

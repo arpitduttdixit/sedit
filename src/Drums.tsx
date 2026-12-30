@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronDown,
   ChevronUp,
+  Library,
+  Save,
   Drum,
   Play,
   Square,
@@ -9,6 +11,28 @@ import {
   X,
 } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
+
+import { BeatLibrary, type LibraryMode } from "./BeatLibrary";
+import {
+  bankKey,
+  barsOf,
+  grooveOf,
+  hasHits,
+  toggleHit,
+  samePattern,
+  libraryKey,
+  builtins,
+  initial,
+  instruments,
+  readBeats,
+  readCollection,
+  sameBeat,
+  snapshot,
+  validTempo,
+  type Beat,
+  type Collection,
+  type Entry,
+} from "./beats";
 
 export type DrumMix = { enabled: boolean; volume: number };
 export const defaultMix: DrumMix = { enabled: true, volume: 35 };
@@ -47,7 +71,6 @@ function DrumLevel({
   );
 }
 
-const instruments = ["Kick", "Snare", "Hi-hat", "Clap", "Tom"];
 const subdivisions = [
   "1",
   "e",
@@ -66,55 +89,6 @@ const subdivisions = [
   "&",
   "a",
 ];
-type Beat = { bpm: number; rows: number[] };
-const mask = (...steps: number[]) =>
-  steps.reduce((bits, n) => bits | (1 << (n - 1)), 0);
-const initial: Beat[] = [
-  {
-    bpm: 96,
-    rows: [mask(1, 9), mask(5, 13), mask(1, 3, 5, 7, 9, 11, 13, 15), 0, 0],
-  },
-  {
-    bpm: 78,
-    rows: [mask(1, 7, 12), mask(9), mask(1, 4, 7, 11, 15, 16), 0, mask(6, 14)],
-  },
-  {
-    bpm: 124,
-    rows: [mask(1, 5, 9, 13), 0, mask(3, 7, 11, 15), mask(5, 13), 0],
-  },
-  { bpm: 100, rows: [0, 0, 0, 0, 0] },
-];
-const storageKey = "sedit.beatEditor.v1";
-function validTempo(bpm: number) {
-  return Number.isInteger(bpm) && bpm >= 50 && bpm <= 200;
-}
-function readBeats() {
-  try {
-    const data = JSON.parse(localStorage.getItem(storageKey) ?? "null");
-    if (
-      Array.isArray(data?.beats) &&
-      data.beats.length === initial.length &&
-      Number.isInteger(data.index) &&
-      data.index >= 0 &&
-      data.index < initial.length &&
-      data.beats.every(
-        (b: Beat) =>
-          validTempo(b.bpm) &&
-          Array.isArray(b.rows) &&
-          b.rows.length === instruments.length &&
-          b.rows.every((n) => Number.isInteger(n) && n >= 0 && n <= 65535),
-      )
-    ) {
-      return data as { beats: Beat[]; index: number };
-    }
-  } catch {
-    /* Use the starting grid if preferences are unavailable. */
-  }
-  return { beats: initial, index: 0 };
-}
-function grooveOf(b: Beat) {
-  return { bpm: b.bpm, pattern: { steps: b.rows } };
-}
 
 export function useBeatEditor(
   warn: (message: string) => void,
@@ -123,22 +97,44 @@ export function useBeatEditor(
   const [bank, setBank] = useState(readBeats);
   const { beats, index } = bank;
   const current = beats[index];
-  const [volume, setVolume] = useState(defaultMix.volume);
+  const { volume } = current;
+  const [collection, setCollection] = useState(readCollection);
+  const [message, setMessage] = useState("");
+  const sourceId = beats[initial.length]?.sourceId;
+  const working =
+    builtins.find((b) => b.id === sourceId) ??
+    collection.saved.find((b) => b.id === sourceId);
+  const source = index === initial.length ? working : undefined;
+  function storeCollection(next: Collection) {
+    try {
+      localStorage.setItem(libraryKey, JSON.stringify(next));
+      setCollection(next);
+    } catch {
+      throw Error(
+        "Couldn’t save the beat library. Check available storage on this Mac.",
+      );
+    }
+  }
   const [preview, setPreview] = useState(false);
   const [step, setStep] = useState(0);
   const [armed, arm] = useState(false);
   const [expanded, expand] = useState(false);
   const [tempoDraft, draft] = useState<string | null>(null);
   const valid = tempoDraft === null;
-  const playable = valid && current.rows.some(Boolean);
+  const playable = valid && hasHits(current);
   const frozen = useRef<Beat | null>(null);
   useEffect(() => {
     try {
-      localStorage.setItem(storageKey, JSON.stringify(bank));
+      localStorage.setItem(bankKey, JSON.stringify(bank));
     } catch {
       /* Session only. */
     }
   }, [bank]);
+  useEffect(() => {
+    if (!message) return;
+    const timer = setTimeout(() => setMessage(""), 2500);
+    return () => clearTimeout(timer);
+  }, [message]);
   useEffect(() => {
     if (!preview) return;
     let cancelled = false;
@@ -174,28 +170,27 @@ export function useBeatEditor(
   }
   function choose(next: number, beat = beats[next]) {
     draft(null);
-    setBank({
-      index: next,
-      beats: beats.map((b, i) => (i === next ? beat : b)),
-    });
-    if (preview) void audition(beat);
+    setMessage("");
+    const updated = [...beats];
+    updated[next] = beat;
+    setBank({ index: next, beats: updated });
+    if (preview) void audition(beat, beat.volume);
     // The monitor ignores edits when stopped, even if the last meter reading
     // still showed a playing step. Only Start beat can open a new stream.
     else if (recording)
-      void live(beat, volume, "edit").catch((e) => warn(String(e)));
+      void live(beat, beat.volume, "edit").catch((e) => warn(String(e)));
+  }
+  function loadEntry(entry: Entry) {
+    choose(initial.length, { ...snapshot(entry.beat), sourceId: entry.id });
+    expand(true);
   }
   function tempo(text: string) {
     if (validTempo(Number(text)))
       choose(index, { ...current, bpm: Number(text) });
     else draft(text);
   }
-  function flip(row: number, column: number) {
-    choose(index, {
-      ...current,
-      rows: current.rows.map((bits, i) =>
-        row === i ? bits ^ (1 << column) : bits,
-      ),
-    });
+  function flip(row: number, column: number, bar: number) {
+    choose(index, toggleHit(current, bar, row, column));
   }
   function live(
     next: Beat | null,
@@ -210,7 +205,10 @@ export function useBeatEditor(
     });
   }
   function level(v: number, active: boolean) {
-    setVolume(v);
+    setBank({
+      index,
+      beats: beats.map((b, i) => (i === index ? { ...b, volume: v } : b)),
+    });
     if (preview) void audition(current, v);
     if (active) void live(null, v, "volume").catch((e) => warn(String(e)));
   }
@@ -226,8 +224,10 @@ export function useBeatEditor(
   async function prepareResume() {
     await stopPreview();
     const next = armed && playable ? current : null;
-    if (next !== frozen.current) await live(next);
-    else if (next) await live(null, volume, "volume");
+    const previous = frozen.current;
+    if (next && previous && samePattern(next, previous))
+      await live(null, volume, "volume");
+    else if (next || previous) await live(next);
     expand(false);
   }
   function reset() {
@@ -238,6 +238,14 @@ export function useBeatEditor(
   }
   return {
     beats,
+    collection,
+    storeCollection,
+    source,
+    working,
+    loadEntry,
+    audition,
+    message,
+    setMessage,
     index,
     current,
     volume,
@@ -282,10 +290,22 @@ export function LiveDrums({
 }) {
   const e = editor;
   const previewMode = !recording || paused;
-  const step = previewMode ? e.step : beat;
+  const position = previewMode ? e.step : beat;
+  const step = position > 0 ? position & 255 : position;
+  const [pinned, setPinned] = useState<number | null>(null);
+  const multi = !!e.current.extraBars;
+  const playingBar = multi && position > 0 ? position >>> 8 : 0;
+  const bar = multi ? (pinned ?? playingBar) : 0;
+  const rows = barsOf(e.current)[bar];
+  useEffect(() => setPinned(null), [e.index, e.current.sourceId]);
   const playing = previewMode ? e.preview : beat > 0;
   const locked = finishing || (recording && !ready) || step === 18;
   const open = e.expanded;
+  const [library, setLibrary] = useState<LibraryMode | null>(null);
+  const personal = e.source && e.collection.saved.includes(e.source);
+  const changed = e.source && !sameBeat(e.current, e.source.beat);
+  const slotName = (i: number) =>
+    i === initial.length ? (e.working?.name ?? "Unsaved") : "Beat " + (i + 1);
   return (
     <div
       className={"live-drums" + (open ? " expanded" : "")}
@@ -298,8 +318,19 @@ export function LiveDrums({
           aria-expanded={open}
           onClick={() => e.expand(!open)}
         >
-          <Drum /> {open ? "Beat editor" : "Beat " + (e.index + 1)}{" "}
+          <Drum /> {open ? "Beat editor" : <span>{slotName(e.index)}</span>}{" "}
           {open ? <ChevronUp /> : <ChevronDown />}
+        </button>
+        <button
+          className="open-beat-library"
+          disabled={locked}
+          onClick={() => {
+            void e.stopPreview();
+            setLibrary("browse");
+          }}
+        >
+          <Library />
+          Beat library
         </button>
         <label className="drum-tempo">
           <input
@@ -358,7 +389,14 @@ export function LiveDrums({
       </div>
       {open && (
         <>
-          <div className="beat-bank" role="group" aria-label="Saved beats">
+          <div
+            className={
+              "beat-bank" +
+              (e.beats.length > initial.length ? " with-copy" : "")
+            }
+            role="group"
+            aria-label="Beat slots"
+          >
             {e.beats.map((b, i) => (
               <button
                 key={i}
@@ -366,8 +404,11 @@ export function LiveDrums({
                 aria-pressed={i === e.index}
                 onClick={() => e.choose(i)}
               >
-                Beat {i + 1}
-                <small>{b.rows.some(Boolean) ? b.bpm + " BPM" : "Empty"}</small>
+                <span title={slotName(i)}>
+                  {slotName(i)}
+                  {i === e.index && changed ? " •" : ""}
+                </span>
+                <small>{hasHits(b) ? b.bpm + " BPM" : "Empty"}</small>
               </button>
             ))}
           </div>
@@ -379,7 +420,12 @@ export function LiveDrums({
             <div className="step-row counts">
               <span>4 / 4</span>
               {subdivisions.map((label, i) => (
-                <span key={i} className={step === i + 1 ? "current" : ""}>
+                <span
+                  key={i}
+                  className={
+                    bar === playingBar && step === i + 1 ? "current" : ""
+                  }
+                >
                   {label}
                 </span>
               ))}
@@ -392,9 +438,11 @@ export function LiveDrums({
                     key={i}
                     disabled={locked}
                     aria-label={name + " step " + (i + 1)}
-                    aria-pressed={!!(e.current.rows[row] & (1 << i))}
-                    className={step === i + 1 ? "current" : ""}
-                    onClick={() => e.flip(row, i)}
+                    aria-pressed={!!(rows[row] & (1 << i))}
+                    className={
+                      bar === playingBar && step === i + 1 ? "current" : ""
+                    }
+                    onClick={() => e.flip(row, i, bar)}
                   />
                 ))}
               </div>
@@ -403,25 +451,51 @@ export function LiveDrums({
         </>
       )}
       <div className="beat-options">
-        <span className="drum-help" role="status">
-          {!e.valid
-            ? "Choose 50–200 BPM."
-            : step === 18
-              ? "Change limit reached. The current beat will keep playing."
-              : step === -2
-                ? "Drum section limit reached."
-                : step < 0
-                  ? "Check the sound output and try again."
-                  : step === 17
-                    ? "Starting drums…"
-                    : !e.playable
-                      ? "Select steps to add hits."
-                      : playing && open
-                        ? "Edit as you play. Changes start on the next step."
-                        : open
-                          ? "Click steps to add or remove hits."
-                          : "Open the beat editor to customize."}
-        </span>
+        {open && multi && step >= 0 && step <= 16 && e.valid ? (
+          <div className="bar-select" role="group" aria-label="Loop bars">
+            Bar
+            {[0, 1, 2, 3].map((n) => (
+              <button
+                key={n}
+                aria-label={"Edit bar " + (n + 1)}
+                aria-pressed={bar === n}
+                aria-current={playing && playingBar === n ? "step" : undefined}
+                onClick={() => setPinned(n)}
+              >
+                {n + 1}
+              </button>
+            ))}
+            <button
+              aria-pressed={pinned === null}
+              title="Show the bar that’s playing"
+              onClick={() => setPinned(null)}
+            >
+              Follow
+            </button>
+            {e.message && <span role="status">Saved</span>}
+          </div>
+        ) : (
+          <span className="drum-help" role="status">
+            {e.message ||
+              (!e.valid
+                ? "Choose 50–200 BPM."
+                : step === 18
+                  ? "Change limit reached. The current beat will keep playing."
+                  : step === -2
+                    ? "Drum section limit reached."
+                    : step < 0
+                      ? "Check the sound output and try again."
+                      : step === 17
+                        ? "Starting drums…"
+                        : !e.playable
+                          ? "Select steps to add hits."
+                          : playing && open
+                            ? "Live edits start on the next step."
+                            : open
+                              ? "Click steps to add or remove hits."
+                              : "Open the beat editor to customize.")}
+          </span>
+        )}
         {previewMode && (
           <label>
             <input
@@ -435,14 +509,45 @@ export function LiveDrums({
         )}
         {open && (
           <button
-            disabled={locked}
-            onClick={() => e.choose(e.index, initial[e.index])}
+            disabled={locked || (e.index === initial.length && !e.source)}
+            onClick={() =>
+              e.source
+                ? e.loadEntry(e.source)
+                : e.choose(e.index, initial[e.index])
+            }
             title="Restore this beat’s starting pattern and tempo"
           >
             Restore pattern
           </button>
         )}
+        {open && personal && (
+          <button
+            disabled={locked || !e.playable || !changed}
+            onClick={() => setLibrary("update")}
+          >
+            Save
+          </button>
+        )}
+        {open && (
+          <button
+            className="save-beat"
+            disabled={locked || !e.playable}
+            onClick={() => setLibrary("save")}
+          >
+            <Save />
+            {personal ? "Save as…" : "Save beat"}
+          </button>
+        )}
       </div>
+      {library && (
+        <BeatLibrary
+          editor={e}
+          mode={library}
+          previewMode={previewMode}
+          locked={locked}
+          close={() => setLibrary(null)}
+        />
+      )}
     </div>
   );
 }
